@@ -1,0 +1,61 @@
+{
+  "name": "tableflow",
+  "version": "0.1.0",
+  "description": "Materialize Kafka topics into Iceberg or Delta tables and manage Confluent Tableflow from TypeScript.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/iceberg-capybara/tableflow.git"
+  },
+  "homepage": "https://github.com/iceberg-capybara/tableflow#readme",
+  "bugs": {
+    "url": "https://github.com/iceberg-capybara/tableflow/issues"
+  },
+  "keywords": [
+    "apache-kafka",
+    "iceberg",
+    "delta-lake",
+    "tableflow",
+    "confluent",
+    "schema-registry",
+    "avro",
+    "protobuf",
+    "typescript"
+  ],
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "bin": {
+    "tableflow": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist/",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prepack": "npm run build",
+    "test": "npm run build && node --test \"test/**/*.test.mjs\"",
+    "coverage": "npm run build && node --test --experimental-test-coverage \"--test-coverage-include=dist/*.js\" \"test/**/*.test.mjs\"",
+    "start": "node dist/cli.js"
+  },
+  "dependencies": {
+    "avro-type": "^0.1.0",
+    "iceberg-typescript": "^0.7.0",
+    "kafka-platform": "^0.1.0",
+    "protobufjs": "8.8.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.0",
+    "typescript": "^5.9.3"
+  }
+}
