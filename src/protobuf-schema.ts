@@ -2,6 +2,7 @@ import type { FieldDefinition, TypeDefinition } from 'iceberg-typescript';
 import protobuf from 'protobufjs';
 import type { Field, FieldBase, MapField, Type } from 'protobufjs';
 import { TableflowError } from './errors.js';
+import { getRecordValue, setRecordValue } from './record.js';
 
 export interface ProtobufSchemaSource {
   schema: string;
@@ -20,7 +21,13 @@ export interface DecodedProtobufRecord {
   value: Record<string, unknown>;
 }
 
-const IMPORT_LINE = /^\s*import\s+(?:(?:public|weak)\s+)?["'][^"']+["']\s*;\s*$/gmu;
+export interface ProtobufMessageSchema {
+  messageType: protobuf.Type;
+  schema: Record<string, unknown>;
+  fields: FieldDefinition[];
+}
+
+const IMPORT_LINE = /^\s*import\s+(?:(?:public|weak)\s+)?(["'])[^"'\r\n]+\1\s*;\s*(?:(?:\/\/[^\r\n]*)|(?:\/\*[\s\S]*?\*\/))?\s*$/gmu;
 const MAX_MESSAGE_INDEX_DEPTH = 128;
 
 function schemaError(message: string, cause?: unknown): TableflowError {
@@ -181,6 +188,39 @@ function messageTypeAt(
   return message;
 }
 
+function selectProtobufMessage(
+  input: Uint8Array,
+  schema: CompiledProtobufSchema,
+  framed: boolean,
+): { messageType: protobuf.Type; payload: Uint8Array } {
+  if (framed) {
+    if (input.byteLength < 6 || input[0] !== 0) {
+      throw new TableflowError('KAFKA_RECORD_INVALID', 'Kafka value has an invalid Confluent Protobuf frame');
+    }
+    const indexed = readMessageIndexes(input.subarray(5));
+    return {
+      messageType: messageTypeAt(schema, indexed.indexes),
+      payload: input.subarray(5 + indexed.bodyOffset),
+    };
+  }
+  const messageTypes = namespaceAt(schema.root, schema.packageName).nestedArray
+    .filter((item): item is protobuf.Type => item instanceof protobuf.Type)
+    .slice(0, schema.topLevelMessageCount);
+  if (messageTypes.length !== 1) {
+    throw schemaError('Unframed Protobuf data needs a schema with exactly one top-level message');
+  }
+  return { messageType: messageTypes[0]!, payload: input };
+}
+
+export function protobufMessageIsRecord(
+  input: Uint8Array,
+  schema: CompiledProtobufSchema,
+  framed: boolean,
+): boolean {
+  const { messageType } = selectProtobufMessage(input, schema, framed);
+  return wellKnownScalarType(wellKnownType(messageType)) === undefined;
+}
+
 function primitiveType(type: string): TypeDefinition {
   switch (type) {
     case 'double': return 'double';
@@ -208,6 +248,27 @@ function wellKnownType(type: protobuf.Type): string | undefined {
   return name.startsWith('.google.protobuf.') ? name.slice('.google.protobuf.'.length) : undefined;
 }
 
+function wellKnownScalarType(name: string | undefined): TypeDefinition | undefined {
+  switch (name) {
+    case 'Timestamp': return 'timestamptz';
+    case 'Duration': return 'long';
+    case 'DoubleValue': return 'double';
+    case 'FloatValue': return 'float';
+    case 'Int32Value': return 'int';
+    case 'UInt32Value':
+    case 'Int64Value': return 'long';
+    case 'UInt64Value':
+    case 'Fixed64Value': return 'decimal(20,0)';
+    case 'BoolValue': return 'boolean';
+    case 'StringValue': return 'string';
+    case 'BytesValue': return 'binary';
+    case 'Struct':
+    case 'Value':
+    case 'ListValue': return 'string';
+    default: return undefined;
+  }
+}
+
 function scalarType(field: FieldBase, stack: ReadonlySet<string>): TypeDefinition {
   const resolved = field.resolvedType;
   if (resolved instanceof protobuf.Enum) return 'string';
@@ -216,19 +277,8 @@ function scalarType(field: FieldBase, stack: ReadonlySet<string>): TypeDefinitio
 }
 
 function messageTypeDefinition(type: protobuf.Type, stack: ReadonlySet<string>): TypeDefinition {
-  const wellKnown = wellKnownType(type);
-  if (wellKnown === 'Timestamp') return 'timestamptz';
-  if (wellKnown === 'Duration') return 'long';
-  if (wellKnown === 'DoubleValue') return 'double';
-  if (wellKnown === 'FloatValue') return 'float';
-  if (wellKnown === 'Int32Value') return 'int';
-  if (wellKnown === 'UInt32Value') return 'long';
-  if (wellKnown === 'Int64Value') return 'long';
-  if (wellKnown === 'UInt64Value' || wellKnown === 'Fixed64Value') return 'decimal(20,0)';
-  if (wellKnown === 'BoolValue') return 'boolean';
-  if (wellKnown === 'StringValue') return 'string';
-  if (wellKnown === 'BytesValue') return 'binary';
-  if (wellKnown === 'Struct' || wellKnown === 'Value' || wellKnown === 'ListValue') return 'string';
+  const scalar = wellKnownScalarType(wellKnownType(type));
+  if (scalar !== undefined) return scalar;
   if (stack.has(type.fullName)) {
     throw schemaError(`Recursive Protobuf message '${type.fullName}' cannot be represented as an Iceberg struct`);
   }
@@ -267,6 +317,7 @@ function evolutionScalar(field: Field, stack: ReadonlySet<string>): unknown {
     return {
       type: 'enum',
       name: resolved.fullName,
+      values: { ...resolved.values },
       symbols: Object.entries(resolved.values)
         .sort((left, right) => left[1] - right[1])
         .map(([name]) => name),
@@ -278,9 +329,8 @@ function evolutionScalar(field: Field, stack: ReadonlySet<string>): unknown {
 
 function evolutionMessage(type: protobuf.Type, stack: ReadonlySet<string>): unknown {
   const wellKnown = wellKnownType(type);
-  if (wellKnown === 'Timestamp') return 'timestamptz';
-  if (wellKnown === 'Duration') return 'long';
-  if (wellKnown?.endsWith('Value') || wellKnown === 'Struct' || wellKnown === 'ListValue') return 'string';
+  const scalar = wellKnownScalarType(wellKnown);
+  if (scalar !== undefined) return scalar;
   if (stack.has(type.fullName)) {
     throw schemaError(`Recursive Protobuf message '${type.fullName}' cannot be represented as an Iceberg struct`);
   }
@@ -317,6 +367,23 @@ export function protobufEvolutionSchema(type: protobuf.Type): Record<string, unk
   return schema as Record<string, unknown>;
 }
 
+export function protobufSchemaForMessage(
+  schema: CompiledProtobufSchema,
+  messageName: string,
+): ProtobufMessageSchema {
+  let messageType: protobuf.Type;
+  try {
+    messageType = schema.root.lookupType(messageName.replace(/^\./u, ''));
+  } catch (cause) {
+    throw schemaError(`Protobuf message '${messageName}' was not found in the registered schema`, cause);
+  }
+  return {
+    messageType,
+    schema: protobufEvolutionSchema(messageType),
+    fields: protobufFieldDefinitions(messageType),
+  };
+}
+
 function enumName(field: FieldBase, value: unknown): unknown {
   if (!(field.resolvedType instanceof protobuf.Enum) || typeof value !== 'number') return value;
   const name = Object.entries(field.resolvedType.values).find(([, id]) => id === value)?.[0];
@@ -331,47 +398,81 @@ function defaultValue(field: Field): unknown {
   return field.defaultValue;
 }
 
-function jsonValue(value: unknown): unknown {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return value;
+function jsonValue(value: unknown, kind: 'struct' | 'value' | 'list' = 'value'): unknown {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new TableflowError('KAFKA_RECORD_INVALID', `Protobuf JSON ${kind} value is invalid`);
+  }
   const record = value as Record<string, unknown>;
-  if ('nullValue' in record) return null;
-  if ('numberValue' in record) return record['numberValue'];
-  if ('stringValue' in record) return record['stringValue'];
-  if ('boolValue' in record) return record['boolValue'];
-  if (typeof record['structValue'] === 'object' && record['structValue'] !== null) {
-    return jsonValue(record['structValue']);
+  if (kind === 'value') {
+    if ('nullValue' in record) {
+      const nullValue = record['nullValue'];
+      if (nullValue !== 'NULL_VALUE' && nullValue !== 0 && nullValue !== '0') {
+        throw new TableflowError('KAFKA_RECORD_INVALID', 'Protobuf JSON Value has an invalid null variant');
+      }
+      return null;
+    }
+    if ('numberValue' in record) {
+      const number = record['numberValue'];
+      if (typeof number !== 'number' || !Number.isFinite(number)) {
+        throw new TableflowError('KAFKA_RECORD_INVALID', 'Protobuf JSON Value has an invalid number variant');
+      }
+      return number;
+    }
+    if ('stringValue' in record) return record['stringValue'];
+    if ('boolValue' in record) return record['boolValue'];
+    if ('structValue' in record) return jsonValue(record['structValue'], 'struct');
+    if ('listValue' in record) return jsonValue(record['listValue'], 'list');
+    throw new TableflowError('KAFKA_RECORD_INVALID', 'Protobuf JSON Value has no selected variant');
   }
-  const listValue = record['listValue'];
-  if (typeof listValue === 'object' && listValue !== null && !Array.isArray(listValue)) {
-    const values = (listValue as Record<string, unknown>)['values'];
-    if (Array.isArray(values)) return values.map(jsonValue);
+  if (kind === 'struct') {
+    const fields = record['fields'] ?? {};
+    if (typeof fields !== 'object' || fields === null || Array.isArray(fields)) {
+      throw new TableflowError('KAFKA_RECORD_INVALID', 'Protobuf JSON Struct fields are invalid');
+    }
+    return Object.fromEntries(Object.entries(fields as Record<string, unknown>)
+      .map(([key, item]) => [key, jsonValue(item, 'value')]));
   }
-  if (Array.isArray(record['listValue'])) return record['listValue'].map(jsonValue);
-  if (typeof record['fields'] === 'object' && record['fields'] !== null && !Array.isArray(record['fields'])) {
-    return Object.fromEntries(Object.entries(record['fields'] as Record<string, unknown>)
-      .map(([key, item]) => [key, jsonValue(item)]));
+  const values = record['values'] ?? [];
+  if (!Array.isArray(values)) {
+    throw new TableflowError('KAFKA_RECORD_INVALID', 'Protobuf JSON ListValue values are invalid');
   }
-  if (Array.isArray(record['values'])) return record['values'].map(jsonValue);
-  return Object.fromEntries(Object.entries(record).map(([key, item]) => [key, jsonValue(item)]));
+  return values.map((item) => jsonValue(item, 'value'));
 }
 
 function normalizeWellKnown(type: protobuf.Type, value: unknown): unknown {
   const name = wellKnownType(type);
-  if (name === 'Struct' || name === 'Value' || name === 'ListValue') {
-    return JSON.stringify(jsonValue(value));
-  }
+  if (name === 'Struct') return JSON.stringify(jsonValue(value, 'struct'));
+  if (name === 'Value') return JSON.stringify(jsonValue(value, 'value'));
+  if (name === 'ListValue') return JSON.stringify(jsonValue(value, 'list'));
   if (name === 'Timestamp' || name === 'Duration') {
     if (typeof value !== 'object' || value === null || Array.isArray(value)) return value;
     const record = value as Record<string, unknown>;
     const seconds = BigInt(String(record['seconds'] ?? 0));
     const nanos = BigInt(Number(record['nanos'] ?? 0));
+    if (name === 'Timestamp') {
+      if (seconds < -62_135_596_800n || seconds > 253_402_300_799n ||
+        nanos < 0n || nanos > 999_999_999n || nanos % 1_000n !== 0n) {
+        throw new TableflowError('KAFKA_RECORD_INVALID', 'Protobuf Timestamp is outside its valid range');
+      }
+    } else if (seconds < -315_576_000_000n || seconds > 315_576_000_000n ||
+      nanos < -999_999_999n || nanos > 999_999_999n ||
+      nanos % 1_000n !== 0n ||
+      (seconds > 0n && nanos < 0n) || (seconds < 0n && nanos > 0n) ||
+      (seconds === 315_576_000_000n && nanos > 0n) ||
+      (seconds === -315_576_000_000n && nanos < 0n)) {
+      throw new TableflowError('KAFKA_RECORD_INVALID', 'Protobuf Duration is outside its valid range');
+    }
     const micros = seconds * 1_000_000n + nanos / 1_000n;
-    return name === 'Duration' ? micros : micros;
+    return micros;
   }
   if (name?.endsWith('Value')) {
-    return typeof value === 'object' && value !== null && !Array.isArray(value)
-      ? (value as Record<string, unknown>)['value'] ?? null
-      : value;
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) return value;
+    const record = value as Record<string, unknown>;
+    if (record['value'] !== undefined) return record['value'];
+    const valueField = type.fields['value'];
+    if (!valueField) return null;
+    const fallback = defaultValue(valueField);
+    return valueField.bytes && Array.isArray(fallback) ? Uint8Array.from(fallback) : fallback;
   }
   if (name === 'NullValue') return 'NULL_VALUE';
   return undefined;
@@ -399,7 +500,7 @@ function normalizeMessage(type: protobuf.Type, value: unknown): Record<string, u
   const input = value as Record<string, unknown>;
   const output: Record<string, unknown> = {};
   for (const field of type.fieldsArray) {
-    let fieldValue = input[field.name];
+    let fieldValue = getRecordValue(input, field.name);
     if (field.map) {
       if (fieldValue === undefined || fieldValue === null) fieldValue = {};
       if (typeof fieldValue !== 'object' || Array.isArray(fieldValue)) {
@@ -410,13 +511,13 @@ function normalizeMessage(type: protobuf.Type, value: unknown): Record<string, u
         normalizedMapKey(key, mapField),
         normalizeFieldValue(mapField, item),
       ] as const);
-      output[field.name] = new Map(entries);
+      setRecordValue(output, field.name, new Map(entries));
     } else if (field.repeated) {
       if (fieldValue === undefined || fieldValue === null) fieldValue = [];
       if (!Array.isArray(fieldValue)) {
         throw new TableflowError('KAFKA_RECORD_INVALID', `Protobuf repeated field '${field.name}' is invalid`);
       }
-      output[field.name] = fieldValue.map((item) => normalizeFieldValue(field, item));
+      setRecordValue(output, field.name, fieldValue.map((item) => normalizeFieldValue(field, item)));
     } else {
       if (fieldValue === undefined) {
         if (field.required) {
@@ -424,7 +525,7 @@ function normalizeMessage(type: protobuf.Type, value: unknown): Record<string, u
         }
         fieldValue = field.hasPresence ? null : defaultValue(field);
       }
-      output[field.name] = fieldValue === null ? null : normalizeFieldValue(field, fieldValue);
+      setRecordValue(output, field.name, fieldValue === null ? null : normalizeFieldValue(field, fieldValue));
     }
   }
   return output;
@@ -448,25 +549,7 @@ export function decodeConfluentProtobuf(
   schema: CompiledProtobufSchema,
   framed: boolean,
 ): DecodedProtobufRecord {
-  let messageType: protobuf.Type;
-  let payload: Uint8Array;
-  if (framed) {
-    if (input.byteLength < 6 || input[0] !== 0) {
-      throw new TableflowError('KAFKA_RECORD_INVALID', 'Kafka value has an invalid Confluent Protobuf frame');
-    }
-    const indexed = readMessageIndexes(input.subarray(5));
-    messageType = messageTypeAt(schema, indexed.indexes);
-    payload = input.subarray(5 + indexed.bodyOffset);
-  } else {
-    const messageTypes = namespaceAt(schema.root, schema.packageName).nestedArray
-      .filter((item): item is protobuf.Type => item instanceof protobuf.Type)
-      .slice(0, schema.topLevelMessageCount);
-    if (messageTypes.length !== 1) {
-      throw schemaError('Unframed Protobuf data needs a schema with exactly one top-level message');
-    }
-    messageType = messageTypes[0]!;
-    payload = input;
-  }
+  const { messageType, payload } = selectProtobufMessage(input, schema, framed);
 
   try {
     const decoded = messageType.decode(payload);

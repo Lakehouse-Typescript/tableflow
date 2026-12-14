@@ -101,7 +101,8 @@ test('maps Delta schema JSON back to Iceberg and honors stored Iceberg IDs', () 
   assert.equal(parsed.fields.find((field) => field.name === 'nested').type.fields[0].required, false);
 
   const stored = schema([{ name: 'id', type: 'long', required: false }]);
-  const restored = icebergSchemaFromDelta(deltaText, JSON.stringify(stored));
+  const storedDeltaText = JSON.stringify(deltaSchemaFromIceberg(stored));
+  const restored = icebergSchemaFromDelta(storedDeltaText, JSON.stringify(stored));
   assert.equal(restored.fields[0].id, stored.fields[0].id);
   assert.equal(restored.fields[0].type, 'long');
 });

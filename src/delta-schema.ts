@@ -19,9 +19,8 @@ function invalidSchema(message: string): TableflowError {
 }
 
 function primitiveToDelta(type: string): string {
-  if (type.startsWith('decimal(') || type.startsWith('fixed[')) {
-    return type.startsWith('fixed[') ? 'binary' : type;
-  }
+  if (type.startsWith('decimal(')) return deltaDecimalType(type);
+  if (type.startsWith('fixed[')) return 'binary';
   switch (type) {
     case 'boolean': return 'boolean';
     case 'int': return 'integer';
@@ -32,7 +31,7 @@ function primitiveToDelta(type: string): string {
     case 'float': return 'float';
     case 'double': return 'double';
     case 'date': return 'date';
-    case 'timestamp':
+    case 'timestamp': return 'timestamp_ntz';
     case 'timestamptz': return 'timestamp';
     case 'string':
     case 'uuid':
@@ -88,6 +87,78 @@ function object(value: unknown): Record<string, unknown> | undefined {
   return value as Record<string, unknown>;
 }
 
+function requiredBoolean(value: Record<string, unknown>, name: string): boolean {
+  if (typeof value[name] !== 'boolean') {
+    throw invalidSchema(`Delta schema property '${name}' must be a boolean`);
+  }
+  return value[name] as boolean;
+}
+
+function deltaDecimalType(value: string): string {
+  const match = /^decimal\(\s*(\d+)\s*,\s*(\d+)\s*\)$/iu.exec(value);
+  if (!match) throw invalidSchema(`Delta decimal type '${value}' is invalid`);
+  const precision = Number(match[1]);
+  const scale = Number(match[2]);
+  if (!Number.isSafeInteger(precision) || precision < 1 || precision > 38 ||
+    !Number.isSafeInteger(scale) || scale < 0 || scale > precision) {
+    throw invalidSchema(`Delta decimal type '${value}' is outside the supported precision and scale range`);
+  }
+  return `decimal(${precision},${scale})`;
+}
+
+function deltaTypeShape(value: unknown): unknown {
+  if (typeof value === 'string') {
+    const type = deltaTypeToIceberg(value);
+    return typeof type === 'string' && type.startsWith('decimal(') ? type : value;
+  }
+  const type = object(value);
+  if (!type) throw invalidSchema('Delta field type must be a string or object');
+  if (type['type'] === 'struct' && Array.isArray(type['fields'])) {
+    return {
+      type: 'struct',
+      fields: type['fields'].map(deltaFieldShape).sort((left, right) => left.name.localeCompare(right.name)),
+    };
+  }
+  if (type['type'] === 'array') {
+    return {
+      type: 'array',
+      elementType: deltaTypeShape(type['elementType']),
+      containsNull: requiredBoolean(type, 'containsNull'),
+    };
+  }
+  if (type['type'] === 'map') {
+    return {
+      type: 'map',
+      keyType: deltaTypeShape(type['keyType']),
+      valueType: deltaTypeShape(type['valueType']),
+      valueContainsNull: requiredBoolean(type, 'valueContainsNull'),
+    };
+  }
+  deltaTypeToIceberg(value);
+  return value;
+}
+
+function deltaFieldShape(value: unknown): { name: string; nullable: boolean; type: unknown } {
+  const field = object(value);
+  if (!field || typeof field['name'] !== 'string') {
+    throw invalidSchema('Delta struct has an invalid field');
+  }
+  return {
+    name: field['name'],
+    nullable: requiredBoolean(field, 'nullable'),
+    type: deltaTypeShape(field['type']),
+  };
+}
+
+function deltaSchemaShape(value: unknown): string {
+  const schema = object(value);
+  if (schema?.['type'] !== 'struct' || !Array.isArray(schema['fields'])) {
+    throw invalidSchema('Delta schemaString must describe a struct');
+  }
+  const fields = schema['fields'].map(deltaFieldShape).sort((left, right) => left.name.localeCompare(right.name));
+  return JSON.stringify({ type: 'struct', fields });
+}
+
 function deltaTypeToIceberg(value: unknown): TypeDefinition {
   if (typeof value === 'string') {
     switch (value) {
@@ -98,10 +169,11 @@ function deltaTypeToIceberg(value: unknown): TypeDefinition {
       case 'double': return 'double';
       case 'date': return 'date';
       case 'timestamp': return 'timestamptz';
+      case 'timestamp_ntz': return 'timestamp';
       case 'string': return 'string';
       case 'binary': return 'binary';
       default:
-        if (/^decimal\(\d+,\d+\)$/u.test(value)) return value as TypeDefinition;
+        if (/^decimal\(/iu.test(value)) return deltaDecimalType(value) as TypeDefinition;
         throw invalidSchema(`Delta type '${value}' is not supported by this materializer`);
     }
   }
@@ -118,7 +190,7 @@ function deltaTypeToIceberg(value: unknown): TypeDefinition {
         return {
           name: field['name'],
           type: deltaTypeToIceberg(field['type']),
-          required: field['nullable'] !== true,
+          required: !requiredBoolean(field, 'nullable'),
         };
       }),
     };
@@ -127,7 +199,7 @@ function deltaTypeToIceberg(value: unknown): TypeDefinition {
     return {
       type: 'list',
       element: deltaTypeToIceberg(record['elementType']),
-      elementRequired: record['containsNull'] !== true,
+      elementRequired: !requiredBoolean(record, 'containsNull'),
     };
   }
   if (record['type'] === 'map') {
@@ -135,7 +207,7 @@ function deltaTypeToIceberg(value: unknown): TypeDefinition {
       type: 'map',
       key: deltaTypeToIceberg(record['keyType']),
       value: deltaTypeToIceberg(record['valueType']),
-      valueRequired: record['valueContainsNull'] !== true,
+      valueRequired: !requiredBoolean(record, 'valueContainsNull'),
     };
   }
   throw invalidSchema(`Delta complex type '${String(record['type'])}' is not supported by this materializer`);
@@ -164,7 +236,6 @@ export function icebergSchemaFromDelta(
   storedIcebergSchema?: string,
 ): Schema {
   const stored = parseStoredIcebergSchema(storedIcebergSchema);
-  if (stored) return stored;
   let parsed: unknown;
   try {
     parsed = JSON.parse(schemaString) as unknown;
@@ -175,6 +246,16 @@ export function icebergSchemaFromDelta(
   if (schema?.['type'] !== 'struct' || !Array.isArray(schema['fields'])) {
     throw invalidSchema('Delta schemaString must describe a struct');
   }
+  if (stored) {
+    const expected = deltaSchemaFromIceberg(stored);
+    if (deltaSchemaShape(schema) !== deltaSchemaShape(expected)) {
+      throw new TableflowError(
+        'SCHEMA_EVOLUTION_REQUIRED',
+        'Delta schemaString no longer matches the stored Tableflow Iceberg schema',
+      );
+    }
+    return stored;
+  }
   const definitions = schema['fields'].map((raw): FieldDefinition => {
     const field = object(raw);
     if (!field || typeof field['name'] !== 'string') {
@@ -183,7 +264,7 @@ export function icebergSchemaFromDelta(
     return {
       name: field['name'],
       type: deltaTypeToIceberg(field['type']),
-      required: field['nullable'] !== true,
+      required: !requiredBoolean(field, 'nullable'),
     };
   });
   return defineSchema(definitions);
@@ -197,7 +278,7 @@ function typeShape(type: IcebergType): unknown {
       fields: type.fields.map((field) => ({
         name: field.name,
         type: typeShape(field.type),
-      })),
+      })).sort((left, right) => left.name.localeCompare(right.name)),
     };
   }
   if (type.type === 'list') {

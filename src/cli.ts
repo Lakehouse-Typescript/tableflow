@@ -11,6 +11,21 @@ export interface TableflowCliDependencies {
   createMaterializer?: (config: TableflowMaterializerConfig) => Pick<TableflowMaterializer, 'run'>;
 }
 
+function errorMessage(error: unknown): string {
+  const messages: string[] = [];
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  while (current instanceof Error && !seen.has(current)) {
+    seen.add(current);
+    messages.push(current.message);
+    current = current.cause;
+  }
+  if (current !== undefined && !seen.has(current)) {
+    messages.push(current instanceof Error ? current.message : String(current));
+  }
+  return messages.join('\nCaused by: ');
+}
+
 export function configPath(argv: readonly string[]): string {
   const index = argv.indexOf('--config');
   if (index < 0 || !argv[index + 1]) {
@@ -52,8 +67,7 @@ function isInvokedAsMain(): boolean {
 
 if (isInvokedAsMain()) {
   void main().catch((error: unknown) => {
-    const message = error instanceof Error ? error.message : String(error);
-    process.stderr.write(`${message}\n`);
+    process.stderr.write(`${errorMessage(error)}\n`);
     process.exitCode = 1;
   });
 }

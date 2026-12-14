@@ -61,6 +61,11 @@ function rejectNestedShapeChange(
   next: unknown,
   path: string,
 ): void {
+  const previousNullable = Array.isArray(previous) && previous.some((branch) => branch === 'null');
+  const nextNullable = Array.isArray(next) && next.some((branch) => branch === 'null');
+  if (previousNullable !== nextNullable) {
+    throw new TableflowError('SCHEMA_EVOLUTION_REQUIRED', `Nullability at '${path}' changed`);
+  }
   const oldType = unwrapNullable(previous);
   const nextType = unwrapNullable(next);
   const oldKind = typeName(oldType);
@@ -71,18 +76,30 @@ function rejectNestedShapeChange(
   if (oldKind === 'enum' && nextKind === 'enum' && oldObject && nextObject) {
     const oldValues = object(oldObject['values']);
     const nextValues = object(nextObject['values']);
-    if (oldObject['name'] !== nextObject['name'] || !oldValues || !nextValues) {
+    const oldSymbols = oldObject['symbols'];
+    const nextSymbols = nextObject['symbols'];
+    if (oldObject['name'] !== nextObject['name']) {
       throw new TableflowError('SCHEMA_EVOLUTION_REQUIRED', `Enum schema at '${path}' changed its identity`);
     }
-    for (const [name, id] of Object.entries(oldValues)) {
-      if (nextValues[name] !== id) {
-        throw new TableflowError('SCHEMA_EVOLUTION_REQUIRED', `Enum value '${path}.${name}' changed or was removed`);
+    if (oldValues && nextValues) {
+      for (const [name, id] of Object.entries(oldValues)) {
+        if (nextValues[name] !== id) {
+          throw new TableflowError('SCHEMA_EVOLUTION_REQUIRED', `Enum value '${path}.${name}' changed or was removed`);
+        }
       }
+      return;
     }
-    return;
+    if (Array.isArray(oldSymbols) && Array.isArray(nextSymbols) &&
+      oldSymbols.every((symbol, index) => nextSymbols[index] === symbol)) {
+      return;
+    }
+    throw new TableflowError('SCHEMA_EVOLUTION_REQUIRED', `Enum value '${path}' changed or was removed`);
   }
 
   if (oldKind === 'record' && nextKind === 'record') {
+    if (oldObject?.['name'] !== nextObject?.['name']) {
+      throw new TableflowError('SCHEMA_EVOLUTION_REQUIRED', `Record type at '${path}' changed its identity`);
+    }
     const oldFields = fields(oldType, path);
     const nextFields = fields(nextType, path);
     for (const [name, oldField] of oldFields) {
@@ -109,12 +126,17 @@ function rejectNestedShapeChange(
 
   if (oldKind === 'array' && nextKind === 'array' && oldObject && nextObject) {
     rejectNestedShapeChange(oldObject['items'], nextObject['items'], `${path}[]`);
+    return;
   }
   if (oldKind === 'map' && nextKind === 'map' && oldObject && nextObject) {
     if (canonical(oldObject['keys']) !== canonical(nextObject['keys'])) {
       throw new TableflowError('SCHEMA_EVOLUTION_REQUIRED', `Map key type at '${path}' changed`);
     }
     rejectNestedShapeChange(oldObject['values'], nextObject['values'], `${path}{value}`);
+    return;
+  }
+  if (canonical(oldType) !== canonical(nextType)) {
+    throw new TableflowError('SCHEMA_EVOLUTION_REQUIRED', `Type at '${path}' changed`);
   }
 }
 
@@ -171,14 +193,16 @@ export class SchemaEvolutionTracker {
     subject: string,
     version: number,
     schema: Record<string, unknown>,
+    messageName?: string,
   ): void {
-    const previous = this.#latest.get(subject);
+    const identity = `${role}\u0000${subject}\u0000${messageName ?? ''}`;
+    const previous = this.#latest.get(identity);
     if (previous && version < previous.version) return;
     if (previous && version === previous.version) {
       if (canonical(previous.schema) !== canonical(schema)) {
         throw new TableflowError(
-          'KAFKA_RECORD_INVALID',
-          `Schema Registry returned different schemas for ${subject} version ${version}`,
+          'SCHEMA_REGISTRY_INVALID',
+          `Schema Registry returned different schemas for ${role} subject '${subject}' version ${version}`,
         );
       }
       return;
@@ -192,6 +216,6 @@ export class SchemaEvolutionTracker {
       }
       if (role === 'value') validateValueEvolution(previous.schema, schema);
     }
-    this.#latest.set(subject, { version, schema });
+    this.#latest.set(identity, { version, schema });
   }
 }

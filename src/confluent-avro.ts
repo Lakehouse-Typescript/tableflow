@@ -83,22 +83,31 @@ export function decodeConfluentAvro(
   try {
     schema = JSON.parse(schemaResponse.schema);
   } catch (cause) {
-    throw new TableflowError('KAFKA_RECORD_INVALID', 'Registry returned invalid Avro schema JSON', { cause });
+    throw new TableflowError('SCHEMA_REGISTRY_INVALID', 'Registry returned invalid Avro schema JSON', { cause });
   }
   if (typeof schema !== 'object' || schema === null || Array.isArray(schema)) {
     throw new TableflowError('SCHEMA_UNSUPPORTED', 'Avro root schema must be a record');
   }
   const datum = framed ? input.subarray(5) : input;
-  const rows = readAvro(wrapDatum(schemaResponse.schema, datum)).records;
-  const iterator = rows[Symbol.iterator]();
-  const first = iterator.next();
-  if (first.done) {
-    throw new TableflowError('KAFKA_RECORD_INVALID', 'Avro datum did not contain a record');
+  let value: unknown;
+  try {
+    const records = readAvro(wrapDatum(schemaResponse.schema, datum)).records[Symbol.iterator]();
+    const first = records.next();
+    if (first.done) {
+      throw new TableflowError('KAFKA_RECORD_INVALID', 'Avro datum did not contain a record');
+    }
+    if (!records.next().done) {
+      throw new TableflowError('KAFKA_RECORD_INVALID', 'Avro datum contains more than one record');
+    }
+    value = first.value;
+  } catch (cause) {
+    if (cause instanceof TableflowError) throw cause;
+    throw new TableflowError('KAFKA_RECORD_INVALID', 'Avro datum is invalid', { cause });
   }
   return {
     schemaId: framed ? confluentSchemaId(input) : undefined,
     schemaText: schemaResponse.schema,
     schema: schema as Record<string, unknown>,
-    value: first.value,
+    value,
   };
 }

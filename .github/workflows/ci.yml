@@ -32,3 +32,38 @@ jobs:
         run: npm test
       - name: Check package archive
         run: npm pack --dry-run
+
+  schema-registry-e2e:
+    name: Schema Registry end-to-end
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out Tableflow
+        uses: actions/checkout@v7
+      - name: Check out Kafka Platform
+        uses: actions/checkout@v7
+        with:
+          repository: iceberg-capybara/kafka-platform
+          ref: main
+          path: .integration/kafka-platform
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            .integration/kafka-platform/package-lock.json
+      - name: Install Tableflow dependencies
+        run: npm ci
+      - name: Install Kafka Platform dependencies
+        run: npm ci
+        working-directory: .integration/kafka-platform
+      - name: Build Kafka Platform
+        run: npm run build
+        working-directory: .integration/kafka-platform
+      - name: Build Tableflow
+        run: npm run build
+      - name: Run live registry schema evolution
+        run: node --test test/schema-registry.integration.test.mjs
+        env:
+          SCHEMA_REGISTRY_CLI: ${{ github.workspace }}/.integration/kafka-platform/dist/schema-registry/bin/schema-registry.js

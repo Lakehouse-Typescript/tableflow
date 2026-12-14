@@ -50,6 +50,9 @@
     "start": "node dist/cli.js"
   },
   "dependencies": {
+    "ajv": "^8.20.0",
+    "ajv-draft-04": "^1.0.0",
+    "ajv-formats": "^3.0.1",
     "avro-type": "^0.1.0",
     "iceberg-typescript": "^0.7.0",
     "kafka-platform": "^0.1.0",

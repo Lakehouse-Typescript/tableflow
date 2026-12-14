@@ -20,7 +20,9 @@ const client = new TableflowCloudClient({ apiKey, apiSecret });
 ```
 
 Pass `baseUrl` to use an API-compatible endpoint, `headers` for additional
-request headers, or `fetch` to provide a custom fetch implementation.
+request headers, or `fetch` to provide a custom fetch implementation. Set a
+custom `baseUrl` to the API origin or root path, and pass request credentials
+through `apiKey`, `apiSecret`, and `headers`.
 
 ## List regions and topics
 
@@ -44,8 +46,10 @@ const topics = await client.listAllTopics({ ...scope, tableFormats: ['ICEBERG'] 
 
 Use `listTopics` and `listRegions` to fetch one page at a time. Use their
 `listAll...` versions to follow pagination links and collect every result.
-The list methods accept `pageSize` and, for single-page requests, `pageToken`.
-Pass `{ signal }` as the final argument to cancel a request or list operation.
+The list methods accept `pageSize`; single-page requests also accept
+`pageToken`. For a list-all request, `pageSize` sets the first page size and
+the client follows each API-supplied next link. Pass `{ signal }` as the final
+argument to cancel a request or list operation.
 
 ## Manage resources
 
@@ -72,10 +76,16 @@ const topic = await client.createTopic({
 The exported TypeScript types describe topic formats, storage providers,
 catalog integrations, list results, and update payloads.
 
+Update methods include the supplied environment and Kafka cluster scope in the
+request body. Topic patches support configuration and table formats, and can
+resume a topic with `suspended: false`. Catalog integration patches use the
+configuration fields supported for updates.
+
 ## Handle API errors
 
 Failed HTTP requests throw `TableflowApiError`. It includes the HTTP `status`,
 parsed `errors`, `requestId`, `retryAfter`, and available rate limit values:
+`retryAfter` is reported in seconds for either numeric or HTTP-date headers.
 
 ```ts
 import { TableflowApiError } from 'tableflow';

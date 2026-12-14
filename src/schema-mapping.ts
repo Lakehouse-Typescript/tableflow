@@ -1,5 +1,5 @@
 import type { FieldDefinition, Schema } from 'iceberg-typescript';
-import { avroFields, icebergSchemaFromFields } from './avro-schema.js';
+import { avroFieldsForRecord, icebergSchemaFromFields } from './avro-schema.js';
 import { TableflowError } from './errors.js';
 import { jsonSchemaFieldDefinitions } from './json-schema.js';
 
@@ -29,7 +29,7 @@ function fieldsForSchema(
       }
       return [];
     }
-    return avroFields(input.schema['fields']);
+    return avroFieldsForRecord(input.schema);
   }
   if (input.schema['type'] !== 'object' && input.schema['properties'] === undefined) {
     if (label === 'value') {
@@ -44,9 +44,13 @@ export function icebergSchemaForSources(
   key: SourceSchema | undefined,
   value: SourceSchema,
   metadataNames: readonly [string, string, string, string, string],
+  keyFieldsMayBeMissing = false,
 ): Schema {
+  const keyFields = fieldsForSchema(key, 'key');
   return icebergSchemaFromFields(
-    fieldsForSchema(key, 'key'),
+    keyFieldsMayBeMissing
+      ? keyFields.map((field) => ({ ...field, required: false }))
+      : keyFields,
     fieldsForSchema(value, 'value'),
     metadataNames,
     true,

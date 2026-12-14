@@ -157,11 +157,13 @@ export interface TableflowTopicListParams {
 }
 
 export type TableflowTopicCreate = Pick<TableflowTopic, 'spec'>;
-export type TableflowTopicPatch = {
-  api_version?: 'tableflow/v1';
-  kind?: 'TableflowTopic';
-  spec: Partial<TableflowTopicSpec>;
+export type TableflowTopicPatchSpec = Partial<Pick<
+  TableflowTopicSpec,
+  'config' | 'table_formats'
+>> & {
+  suspended?: false;
 };
+export type TableflowTopicPatch = { spec: TableflowTopicPatchSpec };
 
 export type TableflowCatalogIntegrationConfig =
   | {
@@ -231,11 +233,32 @@ export interface TableflowCatalogIntegrationListParams {
 }
 
 export type TableflowCatalogIntegrationCreate = Pick<TableflowCatalogIntegration, 'spec'>;
-export type TableflowCatalogIntegrationPatch = {
-  api_version?: 'tableflow/v1';
-  kind?: 'CatalogIntegration';
-  spec: Partial<TableflowCatalogIntegrationSpec>;
+export type TableflowCatalogIntegrationUpdateConfig =
+  | { kind: 'AwsGlue'; custom_database?: string }
+  | {
+      kind: 'Snowflake';
+      endpoint?: string;
+      client_id?: string;
+      client_secret?: string;
+      warehouse?: string;
+      allowed_scope?: string;
+      custom_namespace?: string;
+    }
+  | {
+      kind: 'Unity';
+      workspace_endpoint?: string;
+      catalog_name?: string;
+      client_id?: string;
+      client_secret?: string;
+      custom_schema?: string;
+    }
+  | { kind: 'BigLakeMetastore'; custom_namespace?: string };
+export type TableflowCatalogIntegrationPatchSpec = Partial<
+  Pick<TableflowCatalogIntegrationSpec, 'display_name' | 'suspended'>
+> & {
+  config?: TableflowCatalogIntegrationUpdateConfig;
 };
+export type TableflowCatalogIntegrationPatch = { spec: TableflowCatalogIntegrationPatchSpec };
 
 export interface TableflowApiIssue {
   id?: string;
@@ -275,7 +298,7 @@ export class TableflowApiError extends Error {
     this.name = 'TableflowApiError';
     this.errors = errors;
     this.requestId = headers.get('x-request-id') ?? undefined;
-    this.retryAfter = parseHeaderNumber(headers.get('retry-after'));
+    this.retryAfter = parseRetryAfter(headers.get('retry-after'));
     this.rateLimit = {
       limit: parseHeaderNumber(headers.get('x-ratelimit-limit')),
       remaining: parseHeaderNumber(headers.get('x-ratelimit-remaining')),
@@ -295,9 +318,13 @@ export class TableflowCloudClient {
       throw new TypeError('Confluent Cloud API key and secret are required.');
     }
 
-    this.#baseUrl = new URL(options.baseUrl ?? DEFAULT_BASE_URL);
+    const baseUrl = options.baseUrl ?? DEFAULT_BASE_URL;
+    this.#baseUrl = new URL(baseUrl);
     if (this.#baseUrl.protocol !== 'https:' && this.#baseUrl.protocol !== 'http:') {
       throw new TypeError('The API base URL must use HTTP or HTTPS.');
+    }
+    if (this.#baseUrl.username || this.#baseUrl.password || baseUrl.includes('?') || baseUrl.includes('#')) {
+      throw new TypeError('The API base URL must not include credentials, a query, or a fragment.');
     }
     this.#baseUrl.pathname = this.#baseUrl.pathname.replace(/\/+$/, '');
     this.#authorization = `Basic ${Buffer.from(`${options.apiKey}:${options.apiSecret}`, 'utf8').toString('base64')}`;
@@ -319,10 +346,10 @@ export class TableflowCloudClient {
     params: Omit<TableflowRegionListParams, 'pageToken'> = {},
     options: TableflowRequestOptions = {},
   ): Promise<TableflowRegion[]> {
-    return this.#listAll((pageToken) => this.listRegions({
-      ...params,
-      ...(pageToken === undefined ? {} : { pageToken }),
-    }, options));
+    const { pageSize, ...filters } = params;
+    return this.#listAll(`${API_PREFIX}/regions`, (nextPageUrl) => nextPageUrl === undefined
+      ? this.listRegions({ ...filters, ...(pageSize === undefined ? {} : { pageSize }) }, options)
+      : this.#request(nextPageUrl, { method: 'GET', ...options }));
   }
 
   async listTopics(
@@ -341,10 +368,10 @@ export class TableflowCloudClient {
     params: Omit<TableflowTopicListParams, 'pageToken'>,
     options: TableflowRequestOptions = {},
   ): Promise<TableflowTopic[]> {
-    return this.#listAll((pageToken) => this.listTopics({
-      ...params,
-      ...(pageToken === undefined ? {} : { pageToken }),
-    }, options));
+    const { pageSize, ...filters } = params;
+    return this.#listAll(`${API_PREFIX}/tableflow-topics`, (nextPageUrl) => nextPageUrl === undefined
+      ? this.listTopics({ ...filters, ...(pageSize === undefined ? {} : { pageSize }) }, options)
+      : this.#request(nextPageUrl, { method: 'GET', ...options }));
   }
 
   async getTopic(
@@ -369,9 +396,14 @@ export class TableflowCloudClient {
     patch: TableflowTopicPatch,
     options: TableflowRequestOptions = {},
   ): Promise<TableflowTopic> {
+    const scopeBody = requiredScopeBody(scope.environment, scope.kafkaCluster);
     return this.#request(
-      `${API_PREFIX}/tableflow-topics/${encodeURIComponent(scope.displayName)}${queryString(requiredScopeQuery(scope.environment, scope.kafkaCluster))}`,
-      { method: 'PATCH', body: patch, ...options },
+      `${API_PREFIX}/tableflow-topics/${encodeURIComponent(scope.displayName)}`,
+      {
+        method: 'PATCH',
+        body: { ...patch, spec: { ...patch.spec, ...scopeBody } },
+        ...options,
+      },
     );
   }
 
@@ -398,10 +430,10 @@ export class TableflowCloudClient {
     params: Omit<TableflowCatalogIntegrationListParams, 'pageToken'>,
     options: TableflowRequestOptions = {},
   ): Promise<TableflowCatalogIntegration[]> {
-    return this.#listAll((pageToken) => this.listCatalogIntegrations({
-      ...params,
-      ...(pageToken === undefined ? {} : { pageToken }),
-    }, options));
+    const { pageSize, ...filters } = params;
+    return this.#listAll(`${API_PREFIX}/catalog-integrations`, (nextPageUrl) => nextPageUrl === undefined
+      ? this.listCatalogIntegrations({ ...filters, ...(pageSize === undefined ? {} : { pageSize }) }, options)
+      : this.#request(nextPageUrl, { method: 'GET', ...options }));
   }
 
   async getCatalogIntegration(
@@ -426,9 +458,14 @@ export class TableflowCloudClient {
     patch: TableflowCatalogIntegrationPatch,
     options: TableflowRequestOptions = {},
   ): Promise<TableflowCatalogIntegration> {
+    const scopeBody = requiredScopeBody(scope.environment, scope.kafkaCluster);
     return this.#request(
-      `${API_PREFIX}/catalog-integrations/${encodeURIComponent(scope.id)}${queryString(requiredScopeQuery(scope.environment, scope.kafkaCluster))}`,
-      { method: 'PATCH', body: patch, ...options },
+      `${API_PREFIX}/catalog-integrations/${encodeURIComponent(scope.id)}`,
+      {
+        method: 'PATCH',
+        body: { ...patch, spec: { ...patch.spec, ...scopeBody } },
+        ...options,
+      },
     );
   }
 
@@ -443,29 +480,32 @@ export class TableflowCloudClient {
   }
 
   async #listAll<T>(
-    loadPage: (pageToken?: string) => Promise<TableflowResourceList<T>>,
+    endpointPath: string,
+    loadPage: (nextPageUrl?: URL) => Promise<TableflowResourceList<T>>,
   ): Promise<T[]> {
     const data: T[] = [];
-    const seenTokens = new Set<string>();
-    let pageToken: string | undefined;
+    const seenLinks = new Set<string>();
+    let nextPageUrl: URL | undefined;
 
     for (;;) {
-      const page = await loadPage(pageToken);
+      const page = await loadPage(nextPageUrl);
       data.push(...page.data);
-      pageToken = getPageToken(page.metadata.next, this.#baseUrl);
-      if (!pageToken) return data;
-      if (seenTokens.has(pageToken)) {
-        throw new Error('Confluent Tableflow API returned a repeated pagination token.');
+      nextPageUrl = getNextPageUrl(page.metadata.next, this.#baseUrl, endpointPath);
+      if (nextPageUrl === undefined) return data;
+      if (seenLinks.has(nextPageUrl.href)) {
+        throw new Error('Confluent Tableflow API returned a repeated pagination link.');
       }
-      seenTokens.add(pageToken);
+      seenLinks.add(nextPageUrl.href);
     }
   }
 
   async #request<T>(
-    path: string,
+    path: string | URL,
     request: { method: string; body?: unknown; signal?: AbortSignal },
   ): Promise<T> {
-    const url = new URL(`${this.#baseUrl.toString().replace(/\/$/, '')}${path}`);
+    const url = path instanceof URL
+      ? new URL(path.href)
+      : new URL(`${this.#baseUrl.toString().replace(/\/$/, '')}${path}`);
     const headers = new Headers(this.#headers);
     headers.set('authorization', this.#authorization);
     headers.set('accept', 'application/json');
@@ -512,10 +552,25 @@ function appendPagination(
 }
 
 function requiredScopeQuery(environment: string, kafkaCluster: string): URLSearchParams {
+  validateScope(environment, kafkaCluster);
+  return new URLSearchParams({ environment, 'spec.kafka_cluster': kafkaCluster });
+}
+
+function requiredScopeBody(
+  environment: string,
+  kafkaCluster: string,
+): Pick<TableflowTopicSpec, 'environment' | 'kafka_cluster'> {
+  validateScope(environment, kafkaCluster);
+  return {
+    environment: { id: environment },
+    kafka_cluster: { id: kafkaCluster, environment },
+  };
+}
+
+function validateScope(environment: string, kafkaCluster: string): void {
   if (!environment.trim() || !kafkaCluster.trim()) {
     throw new TypeError('environment and kafkaCluster are required.');
   }
-  return new URLSearchParams({ environment, 'spec.kafka_cluster': kafkaCluster });
 }
 
 function queryString(query: URLSearchParams): string {
@@ -523,9 +578,21 @@ function queryString(query: URLSearchParams): string {
   return value ? `?${value}` : '';
 }
 
-function getPageToken(next: string | null | undefined, baseUrl: URL): string | undefined {
-  if (!next) return undefined;
-  return new URL(next, baseUrl).searchParams.get('page_token') ?? undefined;
+function getNextPageUrl(
+  next: string | null | undefined,
+  baseUrl: URL,
+  endpointPath: string,
+): URL | undefined {
+  if (next === null || next === undefined || next === '') return undefined;
+  const url = new URL(next, baseUrl);
+  if (url.origin !== baseUrl.origin || url.username || url.password) {
+    throw new Error('Confluent Tableflow API next link must use the configured API origin.');
+  }
+  const expectedPath = `${baseUrl.pathname.replace(/\/+$/u, '')}${endpointPath}`;
+  if (url.pathname !== expectedPath) {
+    throw new Error('Confluent Tableflow API next link must use the current list endpoint.');
+  }
+  return url;
 }
 
 function getApiIssues(payload: unknown): TableflowApiIssue[] {
@@ -539,4 +606,16 @@ function parseHeaderNumber(value: string | null): number | undefined {
   if (value === null) return undefined;
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function parseRetryAfter(value: string | null): number | undefined {
+  if (value === null) return undefined;
+  if (/^\d+$/u.test(value)) {
+    const seconds = Number(value);
+    return Number.isSafeInteger(seconds) ? seconds : undefined;
+  }
+  if (!/[A-Za-z]{3}/u.test(value)) return undefined;
+  const retryAt = Date.parse(value);
+  if (!Number.isFinite(retryAt)) return undefined;
+  return Math.ceil(Math.max(0, retryAt - Date.now()) / 1_000);
 }

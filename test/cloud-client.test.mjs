@@ -45,7 +45,7 @@ test('validates credentials and API base URLs', () => {
 test('lists regions with filters and follows pagination links', async () => {
   const { client, requests } = createClient((url, _init, count) => {
     if (count === 1 || count === 2) {
-      return jsonResponse({ api_version: 'tableflow/v1', kind: 'RegionList', metadata: { next: 'https://api.example.test/tableflow/v1/regions?page_token=next-1' }, data: [{ id: 'r1' }] });
+      return jsonResponse({ api_version: 'tableflow/v1', kind: 'RegionList', metadata: { next: 'https://api.example.test/tableflow/v1/regions?cloud=AWS&page_token=next-1' }, data: [{ id: 'r1' }] });
     }
     return jsonResponse({ api_version: 'tableflow/v1', kind: 'RegionList', metadata: {}, data: [{ id: 'r2' }] });
   }, { baseUrl: 'https://api.example.test/' });
@@ -59,7 +59,10 @@ test('lists regions with filters and follows pagination links', async () => {
   assert.equal(requests[0].init.headers.get('accept'), 'application/json');
   assert.deepEqual(await client.listAllRegions({ cloud: 'AWS', pageSize: 10 }), [{ id: 'r1' }, { id: 'r2' }]);
   assert.equal(requests[1].url.searchParams.get('page_token'), null);
+  assert.equal(requests[1].url.searchParams.get('page_size'), '10');
   assert.equal(requests[2].url.searchParams.get('page_token'), 'next-1');
+  assert.equal(requests[2].url.searchParams.get('page_size'), null);
+  assert.equal(requests[2].url.searchParams.get('cloud'), 'AWS');
 });
 
 test('lists and manages Tableflow topics with their scoped API parameters', async () => {
@@ -88,22 +91,27 @@ test('lists and manages Tableflow topics with their scoped API parameters', asyn
 test('collects all topic pages while preserving filters', async () => {
   const { client, requests } = createClient((_url, _init, count) => jsonResponse({
     api_version: 'tableflow/v1', kind: 'TableflowTopicList',
-    metadata: count === 1 ? { next: '/tableflow/v1/tableflow-topics?page_token=second' } : {},
+    metadata: count === 1 ? { next: '/tableflow/v1/tableflow-topics?environment=env-2&spec.kafka_cluster=lkc-2&spec.table_formats=DELTA&page_token=second&sort=updated_at' } : {},
     data: [{ id: count }],
   }));
-  const result = await client.listAllTopics({ environment: 'env-2', kafkaCluster: 'lkc-2', tableFormats: ['DELTA'] });
+  const result = await client.listAllTopics({ environment: 'env-2', kafkaCluster: 'lkc-2', tableFormats: ['DELTA'], pageSize: 10 });
   assert.deepEqual(result.map((item) => item.id), [1, 2]);
+  assert.equal(requests[0].url.searchParams.get('page_size'), '10');
   assert.equal(requests[1].url.searchParams.get('environment'), 'env-2');
+  assert.equal(requests[1].url.searchParams.get('spec.kafka_cluster'), 'lkc-2');
+  assert.equal(requests[1].url.searchParams.get('spec.table_formats'), 'DELTA');
   assert.equal(requests[1].url.searchParams.get('page_token'), 'second');
+  assert.equal(requests[1].url.searchParams.get('sort'), 'updated_at');
+  assert.equal(requests[1].url.searchParams.get('page_size'), null);
 });
 
-test('stops pagination when the next link has no page token', async () => {
+test('rejects pagination links that point outside the configured API origin', async () => {
   const { client } = createClient(() => jsonResponse({
     api_version: 'tableflow/v1', kind: 'RegionList',
-    metadata: { next: '/tableflow/v1/regions?limit=10' },
+    metadata: { next: 'https://other.example/tableflow/v1/regions?page_token=next' },
     data: [{ id: 'r1' }],
   }));
-  assert.deepEqual(await client.listAllRegions(), [{ id: 'r1' }]);
+  await assert.rejects(client.listAllRegions(), /next link must use the configured API origin/u);
 });
 
 test('lists and manages catalog integrations', async () => {
@@ -126,14 +134,19 @@ test('lists and manages catalog integrations', async () => {
   assert.equal(requests[4].init.method, 'DELETE');
 });
 
-test('collects catalog integration pages and rejects a repeated token', async () => {
-  const { client } = createClient((_url, _init, count) => jsonResponse({
+test('collects catalog integration pages and rejects a repeated pagination link', async () => {
+  const { client, requests } = createClient((_url, _init, count) => jsonResponse({
     api_version: 'tableflow/v1', kind: 'CatalogIntegrationList',
-    metadata: count === 1 ? { next: 'https://api.confluent.cloud/tableflow/v1/catalog-integrations?page_token=again' }
-      : { next: 'https://api.confluent.cloud/tableflow/v1/catalog-integrations?page_token=again' },
+    metadata: count === 1 ? { next: 'https://api.confluent.cloud/tableflow/v1/catalog-integrations?environment=e&spec.kafka_cluster=c&page_token=again' }
+      : { next: 'https://api.confluent.cloud/tableflow/v1/catalog-integrations?environment=e&spec.kafka_cluster=c&page_token=again' },
     data: [integration],
   }));
-  await assert.rejects(client.listAllCatalogIntegrations({ environment: 'e', kafkaCluster: 'c' }), /repeated pagination token/u);
+  await assert.rejects(
+    client.listAllCatalogIntegrations({ environment: 'e', kafkaCluster: 'c', pageSize: 10 }),
+    /repeated pagination link/u,
+  );
+  assert.equal(requests[0].url.searchParams.get('page_size'), '10');
+  assert.equal(requests[1].url.searchParams.get('page_size'), null);
 });
 
 test('validates pagination and required environment/cluster filters', async () => {
