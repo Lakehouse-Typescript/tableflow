@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { avroFields, icebergSchemaForAvroRecords, icebergSchemaFromFields, normalizeAvroRecord } from '../dist/avro-schema.js';
+import {
+  avroFields,
+  icebergSchemaForAvroRecords,
+  icebergSchemaFromFields,
+  normalizeAvroRecord,
+} from '../dist/avro-schema.js';
 import { TableflowError } from '../dist/errors.js';
 import { validateConfig } from '../dist/config.js';
 import { icebergSchemaForSources } from '../dist/schema-mapping.js';
@@ -32,7 +37,7 @@ test('validates Iceberg and Delta materializer configurations', () => {
     table: { namespace: ['kafka'], name: 'orders', writeMode: 'UPSERT', format: 'ICEBERG' },
     wireFormat: { key: 'RAW', value: 'AUTO' },
     schemaSubjects: { key: 'orders-key', value: 'orders-value' },
-    consumer: { maxPollRecords: 10 },
+    consumer: { fetchMaxWaitMs: 10 },
   });
   assert.strictEqual(validateConfig(configured), configured);
   const delta = config({
@@ -50,7 +55,7 @@ test('validates Iceberg and Delta materializer configurations', () => {
 test('rejects every invalid top-level materializer configuration', () => {
   const invalid = [
     [null, /Configuration must be an object/u],
-    [config({ kafka: { brokers: [] , topic: 'orders', groupId: 'g' } }), /Kafka broker/u],
+    [config({ kafka: { brokers: [], topic: 'orders', groupId: 'g' } }), /Kafka broker/u],
     [config({ kafka: { brokers: ['b'], topic: ' ', groupId: 'g' } }), /Kafka topic/u],
     [config({ kafka: { brokers: ['b'], topic: 't', groupId: '' } }), /consumer group/u],
     [config({ schemaRegistry: { baseUrl: ' ' } }), /Schema Registry URL/u],
@@ -62,8 +67,84 @@ test('rejects every invalid top-level materializer configuration', () => {
     [config({ table: { namespace: ['kafka'], writeMode: 'MERGE' } }), /write mode/u],
     [config({ table: { namespace: ['kafka'], format: 'PARQUET' } }), /Table format/u],
     [config({ catalog: undefined }), /Iceberg REST catalog/u],
-    [config({ table: { namespace: ['kafka'], format: 'DELTA' }, delta: { location: '' } }), /Delta table location/u],
-    [config({ table: { namespace: ['kafka'], format: 'DELTA' }, delta: { location: 's3://t' } }), /WritableFileIO/u],
+    [
+      config({ table: { namespace: ['kafka'], format: 'DELTA' }, delta: { location: '' } }),
+      /Delta table location/u,
+    ],
+    [
+      config({ table: { namespace: ['kafka'], format: 'DELTA' }, delta: { location: 's3://t' } }),
+      /WritableFileIO/u,
+    ],
+  ];
+  for (const [value, message] of invalid) {
+    assert.throws(() => validateConfig(value), { code: 'INVALID_CONFIG', message });
+  }
+});
+
+test('validates optional consumer, schema, wire format, and table settings', () => {
+  const valid = config({
+    kafka: { brokers: ['broker:9092'], topic: 'orders', groupId: 'g', autoOffsetReset: 'latest' },
+    consumer: { fetchMaxWaitMs: 10 },
+    schemaRegistry: { baseUrl: 'http://registry', timeoutMs: 1, maxRetries: 0, latestSchemaCacheMs: 0 },
+    wireFormat: { key: 'CONFLUENT', value: 'RAW' },
+    schemaSubjects: { key: 'orders-key', value: 'orders-value' },
+    table: {
+      namespace: ['kafka'],
+      writeMode: 'UPSERT',
+      recordFailureStrategy: 'SKIP',
+      allowUncheckpointedExistingTable: false,
+      metadataColumnNamingScheme: 'DEFAULT',
+    },
+  });
+  assert.strictEqual(validateConfig(valid), valid);
+
+  const invalid = [
+    [config({ kafka: null }), /Kafka broker/u],
+    [config({ kafka: { brokers: 'broker', topic: 'orders', groupId: 'g' } }), /Kafka broker/u],
+    [config({ kafka: { brokers: [' '], topic: 'orders', groupId: 'g' } }), /Kafka broker/u],
+    [
+      config({ kafka: { brokers: ['b'], topic: 'orders', groupId: 'g', autoOffsetReset: 'none' } }),
+      /autoOffsetReset/u,
+    ],
+    [config({ consumer: null }), /Consumer options/u],
+    [config({ consumer: { maxPollRecords: 10 } }), /Unknown configuration key 'consumer.maxPollRecords'/u],
+    [config({ consumer: { autoCommitIntervalMs: 10 } }), /autoCommitIntervalMs/u],
+    [config({ schemaRegistry: { baseUrl: 'http://registry', timeoutMs: 0 } }), /timeout/u],
+    [config({ table: { namespace: ['kafka'], batch: null } }), /table.batch must be an object/u],
+    [config({ table: { namespace: ['kafka'], batch: { maxRecords: 0 } } }), /maxRecords/u],
+    [config({ table: { namespace: ['kafka'], batch: { maxWaitMs: 0 } } }), /maxWaitMs/u],
+    [config({ schemaRegistry: { baseUrl: 'http://registry', maxRetries: 11 } }), /maxRetries/u],
+    [
+      config({ schemaRegistry: { baseUrl: 'http://registry', latestSchemaCacheMs: -1 } }),
+      /latest schema cache/u,
+    ],
+    [config({ wireFormat: null }), /wireFormat/u],
+    [config({ wireFormat: { other: 'RAW' } }), /Unknown Kafka wire format role/u],
+    [config({ wireFormat: { value: 'JSON' } }), /wire format must be AUTO/u],
+    [config({ schemaSubjects: null }), /schemaSubjects/u],
+    [config({ schemaSubjects: { other: 'subject' } }), /Unknown Schema Registry subject role/u],
+    [config({ table: null }), /namespace/u],
+    [config({ table: { namespace: ['kafka'], recordFailureStrategy: 'RETRY' } }), /Record failure strategy/u],
+    [
+      config({ table: { namespace: ['kafka'], allowUncheckpointedExistingTable: 'yes' } }),
+      /allowUncheckpointedExistingTable/u,
+    ],
+    [
+      config({ table: { namespace: ['kafka'], metadataColumnNamingScheme: 'CUSTOM' } }),
+      /Metadata column naming scheme/u,
+    ],
+    [config({ catalog: { url: ' ' } }), /Iceberg REST catalog/u],
+    [
+      config({ table: { namespace: ['kafka'], format: 'DELTA' }, delta: { location: 'file:///tmp/table' } }),
+      /WritableFileIO/u,
+    ],
+    [
+      config({
+        table: { namespace: ['kafka'], format: 'DELTA' },
+        delta: { location: 'file:///tmp/table', allowLocalFileIO: false },
+      }),
+      /WritableFileIO/u,
+    ],
   ];
   for (const [value, message] of invalid) {
     assert.throws(() => validateConfig(value), { code: 'INVALID_CONFIG', message });
@@ -98,8 +179,14 @@ test('maps Avro primitives, logical types, unions, nested records, arrays, and m
   assert.equal(fields[9].type, 'string');
   assert.equal(fields[10].type, 'binary');
   assert.equal(fields[11].type, 'unknown');
-  assert.deepEqual(avroFields([{ name: 't', type: { type: 'int', logicalType: 'time-millis' } }])[0].type, 'time');
-  assert.equal(avroFields([{ name: 't', type: { type: 'long', logicalType: 'local-timestamp-micros' } }])[0].type, 'timestamp');
+  assert.deepEqual(
+    avroFields([{ name: 't', type: { type: 'int', logicalType: 'time-millis' } }])[0].type,
+    'time',
+  );
+  assert.equal(
+    avroFields([{ name: 't', type: { type: 'long', logicalType: 'local-timestamp-micros' } }])[0].type,
+    'timestamp',
+  );
   assert.equal(avroFields([{ name: 'x', type: 'bytes' }])[0].type, 'binary');
   assert.equal(avroFields([{ name: 'x', type: ['null', ['null', 'int']] }])[0].required, false);
 });
@@ -109,16 +196,24 @@ test('rejects unsupported Avro shapes and duplicate field names', () => {
     null,
     [null],
     [{ name: '', type: 'int' }],
-    [{ name: 'x', type: 'int' }, { name: 'x', type: 'long' }],
+    [
+      { name: 'x', type: 'int' },
+      { name: 'x', type: 'long' },
+    ],
     [{ name: 'x', type: ['int', 'string'] }],
     [{ name: 'x', type: 'Named' }],
-    [{ name: 'x', type: { type: 'bytes', logicalType: 'decimal' } }],
     [{ name: 'x', type: { type: 'fixed', name: 'F', size: 0 } }],
   ];
   for (const fields of invalidFields) {
     assert.throws(() => avroFields(fields), { code: 'SCHEMA_UNSUPPORTED' });
   }
-  assert.throws(() => icebergSchemaForAvroRecords(undefined, { type: 'string' }, metadata), { code: 'SCHEMA_UNSUPPORTED' });
+  assert.equal(
+    avroFields([{ name: 'x', type: { type: 'bytes', logicalType: 'decimal' } }])[0].type,
+    'binary',
+  );
+  assert.throws(() => icebergSchemaForAvroRecords(undefined, { type: 'string' }, metadata), {
+    code: 'SCHEMA_UNSUPPORTED',
+  });
 });
 
 test('combines Avro and source fields while guarding reserved and metadata columns', () => {
@@ -128,22 +223,44 @@ test('combines Avro and source fields while guarding reserved and metadata colum
     metadata,
     true,
   );
-  assert.deepEqual(schema.fields.map((field) => field.name), [
-    'key_id', 'value', 'cflt_key', ...metadata,
-  ]);
-  assert.throws(() => icebergSchemaForAvroRecords(
+  assert.deepEqual(
+    schema.fields.map((field) => field.name),
+    ['key_id', 'value', 'cflt_key', ...metadata],
+  );
+  assert.throws(
+    () =>
+      icebergSchemaForAvroRecords(
+        undefined,
+        { type: 'record', fields: [{ name: 'cflt_key', type: 'string' }] },
+        metadata,
+        true,
+      ),
+    { code: 'SCHEMA_UNSUPPORTED' },
+  );
+  assert.throws(
+    () => icebergSchemaFromFields([], [{ name: metadata[0], type: 'string', required: true }], metadata),
+    { code: 'SCHEMA_UNSUPPORTED' },
+  );
+  assert.throws(
+    () => icebergSchemaForSources(undefined, { format: 'PROTOBUF', schema: {}, fields: undefined }, metadata),
+    { code: 'SCHEMA_UNSUPPORTED' },
+  );
+  assert.throws(
+    () => icebergSchemaForSources(undefined, { format: 'AVRO', schema: { type: 'string' } }, metadata),
+    { code: 'SCHEMA_UNSUPPORTED' },
+  );
+  assert.throws(
+    () => icebergSchemaForSources(undefined, { format: 'JSON', schema: { type: 'string' } }, metadata),
+    { code: 'SCHEMA_UNSUPPORTED' },
+  );
+  const json = icebergSchemaForSources(
     undefined,
-    { type: 'record', fields: [{ name: 'cflt_key', type: 'string' }] },
+    {
+      format: 'JSON',
+      schema: { type: 'object', properties: { id: { type: 'integer' } } },
+    },
     metadata,
-    true,
-  ), { code: 'SCHEMA_UNSUPPORTED' });
-  assert.throws(() => icebergSchemaFromFields([], [{ name: metadata[0], type: 'string', required: true }], metadata), { code: 'SCHEMA_UNSUPPORTED' });
-  assert.throws(() => icebergSchemaForSources(undefined, { format: 'PROTOBUF', schema: {}, fields: undefined }, metadata), { code: 'SCHEMA_UNSUPPORTED' });
-  assert.throws(() => icebergSchemaForSources(undefined, { format: 'AVRO', schema: { type: 'string' } }, metadata), { code: 'SCHEMA_UNSUPPORTED' });
-  assert.throws(() => icebergSchemaForSources(undefined, { format: 'JSON', schema: { type: 'string' } }, metadata), { code: 'SCHEMA_UNSUPPORTED' });
-  const json = icebergSchemaForSources(undefined, {
-    format: 'JSON', schema: { type: 'object', properties: { id: { type: 'integer' } } },
-  }, metadata);
+  );
   assert.ok(json.fields.some((field) => field.name === 'id'));
 });
 
@@ -162,16 +279,19 @@ test('normalizes Avro records, signed decimals, time units, arrays and maps', ()
       { name: 'maybe', type: ['null', 'string'] },
     ],
   };
-  const result = normalizeAvroRecord({
-    amount: Uint8Array.of(0x04, 0xd2),
-    negative: Uint8Array.of(0xfb, 0x2e),
-    whole: Uint8Array.of(0x2a),
-    time: 12,
-    micro: 123n,
-    items: [1, 2],
-    lookup: { x: 3 },
-    nested: { s: 'v' },
-  }, schema);
+  const result = normalizeAvroRecord(
+    {
+      amount: Uint8Array.of(0x04, 0xd2),
+      negative: Uint8Array.of(0xfb, 0x2e),
+      whole: Uint8Array.of(0x2a),
+      time: 12,
+      micro: 123n,
+      items: [1, 2],
+      lookup: { x: 3 },
+      nested: { s: 'v' },
+    },
+    schema,
+  );
   assert.equal(result.amount, '12.34');
   assert.equal(result.negative, '-12.34');
   assert.equal(result.whole, '42');

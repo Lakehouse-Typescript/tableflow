@@ -5,13 +5,23 @@ import { TableflowApiError, TableflowCloudClient } from '../dist/cloud-client.js
 const topic = {
   api_version: 'tableflow/v1',
   kind: 'TableflowTopic',
-  spec: { display_name: 'orders', storage: { kind: 'Managed' }, environment: { id: 'env-1' }, kafka_cluster: { id: 'lkc-1' } },
+  spec: {
+    display_name: 'orders',
+    storage: { kind: 'Managed' },
+    environment: { id: 'env-1' },
+    kafka_cluster: { id: 'lkc-1' },
+  },
 };
 const integration = {
   api_version: 'tableflow/v1',
   kind: 'CatalogIntegration',
   id: 'tci-1',
-  spec: { display_name: 'glue', config: { kind: 'AwsGlue', provider_integration_id: 'cspi-1' }, environment: { id: 'env-1' }, kafka_cluster: { id: 'lkc-1' } },
+  spec: {
+    display_name: 'glue',
+    config: { kind: 'AwsGlue', provider_integration_id: 'cspi-1' },
+    environment: { id: 'env-1' },
+    kafka_cluster: { id: 'lkc-1' },
+  },
 };
 
 function jsonResponse(value, status = 200, headers = {}) {
@@ -38,24 +48,60 @@ function createClient(handler, options = {}) {
 test('validates credentials and API base URLs', () => {
   assert.throws(() => new TableflowCloudClient({ apiKey: '', apiSecret: 'secret' }), /API key and secret/u);
   assert.throws(() => new TableflowCloudClient({ apiKey: 'key', apiSecret: ' ' }), /API key and secret/u);
-  assert.throws(() => new TableflowCloudClient({ apiKey: 'key', apiSecret: 'secret', baseUrl: 'ftp://host' }), /HTTP or HTTPS/u);
+  assert.throws(
+    () => new TableflowCloudClient({ apiKey: 'key', apiSecret: 'secret', baseUrl: 'ftp://host' }),
+    /HTTP or HTTPS/u,
+  );
+  assert.throws(
+    () => new TableflowCloudClient({ apiKey: 'key', apiSecret: 'secret', baseUrl: 'https://user:pass@host' }),
+    /must not include credentials/u,
+  );
+  assert.throws(
+    () =>
+      new TableflowCloudClient({ apiKey: 'key', apiSecret: 'secret', baseUrl: 'https://host?token=secret' }),
+    /must not include credentials/u,
+  );
+  assert.throws(
+    () => new TableflowCloudClient({ apiKey: 'key', apiSecret: 'secret', timeoutMs: 0 }),
+    /timeoutMs must be a positive integer/u,
+  );
+  assert.throws(
+    () => new TableflowCloudClient({ apiKey: 'key', apiSecret: 'secret', maxPages: 0 }),
+    /maxPages must be a positive integer/u,
+  );
   assert.doesNotThrow(() => new TableflowCloudClient({ apiKey: 'key', apiSecret: 'secret' }));
 });
 
 test('lists regions with filters and follows pagination links', async () => {
-  const { client, requests } = createClient((url, _init, count) => {
-    if (count === 1 || count === 2) {
-      return jsonResponse({ api_version: 'tableflow/v1', kind: 'RegionList', metadata: { next: 'https://api.example.test/tableflow/v1/regions?cloud=AWS&page_token=next-1' }, data: [{ id: 'r1' }] });
-    }
-    return jsonResponse({ api_version: 'tableflow/v1', kind: 'RegionList', metadata: {}, data: [{ id: 'r2' }] });
-  }, { baseUrl: 'https://api.example.test/' });
+  const { client, requests } = createClient(
+    (url, _init, count) => {
+      if (count === 1 || count === 2) {
+        return jsonResponse({
+          api_version: 'tableflow/v1',
+          kind: 'RegionList',
+          metadata: { next: 'https://api.example.test/tableflow/v1/regions?cloud=AWS&page_token=next-1' },
+          data: [{ id: 'r1' }],
+        });
+      }
+      return jsonResponse({
+        api_version: 'tableflow/v1',
+        kind: 'RegionList',
+        metadata: {},
+        data: [{ id: 'r2' }],
+      });
+    },
+    { baseUrl: 'https://api.example.test/' },
+  );
 
   const first = await client.listRegions({ cloud: 'AWS', pageSize: 50, pageToken: 'start' });
   assert.equal(first.data[0].id, 'r1');
   assert.equal(requests[0].url.searchParams.get('cloud'), 'AWS');
   assert.equal(requests[0].url.searchParams.get('page_size'), '50');
   assert.equal(requests[0].url.searchParams.get('page_token'), 'start');
-  assert.equal(requests[0].init.headers.get('authorization'), `Basic ${Buffer.from('key:secret').toString('base64')}`);
+  assert.equal(
+    requests[0].init.headers.get('authorization'),
+    `Basic ${Buffer.from('key:secret').toString('base64')}`,
+  );
   assert.equal(requests[0].init.headers.get('accept'), 'application/json');
   assert.deepEqual(await client.listAllRegions({ cloud: 'AWS', pageSize: 10 }), [{ id: 'r1' }, { id: 'r2' }]);
   assert.equal(requests[1].url.searchParams.get('page_token'), null);
@@ -68,10 +114,21 @@ test('lists regions with filters and follows pagination links', async () => {
 test('lists and manages Tableflow topics with their scoped API parameters', async () => {
   const { client, requests } = createClient((_url, _init, count) => {
     if (count === 5) return new Response(null, { status: 204 });
-    if (count === 1) return jsonResponse({ api_version: 'tableflow/v1', kind: 'TableflowTopicList', metadata: {}, data: [topic] });
+    if (count === 1)
+      return jsonResponse({
+        api_version: 'tableflow/v1',
+        kind: 'TableflowTopicList',
+        metadata: {},
+        data: [topic],
+      });
     return jsonResponse(topic);
   });
-  await client.listTopics({ environment: 'env-1', kafkaCluster: 'lkc-1', tableFormats: ['ICEBERG', 'DELTA'], pageSize: 3 });
+  await client.listTopics({
+    environment: 'env-1',
+    kafkaCluster: 'lkc-1',
+    tableFormats: ['ICEBERG', 'DELTA'],
+    pageSize: 3,
+  });
   assert.equal(requests[0].url.searchParams.get('environment'), 'env-1');
   assert.equal(requests[0].url.searchParams.get('spec.kafka_cluster'), 'lkc-1');
   assert.deepEqual(requests[0].url.searchParams.getAll('spec.table_formats'), ['ICEBERG', 'DELTA']);
@@ -82,20 +139,46 @@ test('lists and manages Tableflow topics with their scoped API parameters', asyn
   await client.createTopic({ spec: topic.spec });
   assert.equal(requests[2].init.method, 'POST');
   assert.deepEqual(JSON.parse(requests[2].init.body), { spec: topic.spec });
-  await client.updateTopic({ displayName: 'orders', environment: 'env-1', kafkaCluster: 'lkc-1' }, { spec: { suspended: false } });
+  await client.updateTopic(
+    { displayName: 'orders', environment: 'env-1', kafkaCluster: 'lkc-1' },
+    { spec: { suspended: false } },
+  );
   assert.equal(requests[3].init.method, 'PATCH');
   await client.deleteTopic({ displayName: 'orders', environment: 'env-1', kafkaCluster: 'lkc-1' });
   assert.equal(requests[4].init.method, 'DELETE');
 });
 
+test('keeps resource methods and bodies fixed when caller options contain overrides', async () => {
+  const { client, requests } = createClient(() => jsonResponse(topic));
+  await client.createTopic({ spec: topic.spec }, { method: 'DELETE', body: { unexpected: true } });
+  assert.equal(requests[0].init.method, 'POST');
+  assert.deepEqual(JSON.parse(requests[0].init.body), { spec: topic.spec });
+});
+
 test('collects all topic pages while preserving filters', async () => {
-  const { client, requests } = createClient((_url, _init, count) => jsonResponse({
-    api_version: 'tableflow/v1', kind: 'TableflowTopicList',
-    metadata: count === 1 ? { next: '/tableflow/v1/tableflow-topics?environment=env-2&spec.kafka_cluster=lkc-2&spec.table_formats=DELTA&page_token=second&sort=updated_at' } : {},
-    data: [{ id: count }],
-  }));
-  const result = await client.listAllTopics({ environment: 'env-2', kafkaCluster: 'lkc-2', tableFormats: ['DELTA'], pageSize: 10 });
-  assert.deepEqual(result.map((item) => item.id), [1, 2]);
+  const { client, requests } = createClient((_url, _init, count) =>
+    jsonResponse({
+      api_version: 'tableflow/v1',
+      kind: 'TableflowTopicList',
+      metadata:
+        count === 1
+          ? {
+              next: '/tableflow/v1/tableflow-topics?environment=env-2&spec.kafka_cluster=lkc-2&spec.table_formats=DELTA&page_token=second&sort=updated_at',
+            }
+          : {},
+      data: [{ id: count }],
+    }),
+  );
+  const result = await client.listAllTopics({
+    environment: 'env-2',
+    kafkaCluster: 'lkc-2',
+    tableFormats: ['DELTA'],
+    pageSize: 10,
+  });
+  assert.deepEqual(
+    result.map((item) => item.id),
+    [1, 2],
+  );
   assert.equal(requests[0].url.searchParams.get('page_size'), '10');
   assert.equal(requests[1].url.searchParams.get('environment'), 'env-2');
   assert.equal(requests[1].url.searchParams.get('spec.kafka_cluster'), 'lkc-2');
@@ -105,22 +188,61 @@ test('collects all topic pages while preserving filters', async () => {
   assert.equal(requests[1].url.searchParams.get('page_size'), null);
 });
 
+test('resolves query-only pagination links against the list endpoint', async () => {
+  const { client, requests } = createClient((_url, _init, count) =>
+    jsonResponse({
+      data: [{ id: count }],
+      metadata: count === 1 ? { next: '?page_token=next' } : {},
+    }),
+  );
+  assert.deepEqual(await client.listAllRegions(), [{ id: 1 }, { id: 2 }]);
+  assert.equal(requests[1].url.pathname, '/tableflow/v1/regions');
+  assert.equal(requests[1].url.searchParams.get('page_token'), 'next');
+});
+
 test('rejects pagination links that point outside the configured API origin', async () => {
-  const { client } = createClient(() => jsonResponse({
-    api_version: 'tableflow/v1', kind: 'RegionList',
-    metadata: { next: 'https://other.example/tableflow/v1/regions?page_token=next' },
-    data: [{ id: 'r1' }],
-  }));
+  const { client } = createClient(() =>
+    jsonResponse({
+      api_version: 'tableflow/v1',
+      kind: 'RegionList',
+      metadata: { next: 'https://other.example/tableflow/v1/regions?page_token=next' },
+      data: [{ id: 'r1' }],
+    }),
+  );
   await assert.rejects(client.listAllRegions(), /next link must use the configured API origin/u);
+
+  const wrongEndpoint = createClient(() =>
+    jsonResponse({
+      api_version: 'tableflow/v1',
+      kind: 'RegionList',
+      metadata: { next: 'https://api.confluent.cloud/tableflow/v1/catalog-integrations?page_token=next' },
+      data: [{ id: 'r1' }],
+    }),
+  );
+  await assert.rejects(
+    wrongEndpoint.client.listAllRegions(),
+    /next link must use the current list endpoint/u,
+  );
 });
 
 test('lists and manages catalog integrations', async () => {
   const { client, requests } = createClient((_url, init, count) => {
     if (init.method === 'DELETE') return new Response(null, { status: 204 });
-    if (count === 1) return jsonResponse({ api_version: 'tableflow/v1', kind: 'CatalogIntegrationList', metadata: {}, data: [integration] });
+    if (count === 1)
+      return jsonResponse({
+        api_version: 'tableflow/v1',
+        kind: 'CatalogIntegrationList',
+        metadata: {},
+        data: [integration],
+      });
     return jsonResponse(integration, count === 3 ? 202 : 200);
   });
-  await client.listCatalogIntegrations({ environment: 'env-1', kafkaCluster: 'lkc-1', pageSize: 20, pageToken: 'p1' });
+  await client.listCatalogIntegrations({
+    environment: 'env-1',
+    kafkaCluster: 'lkc-1',
+    pageSize: 20,
+    pageToken: 'p1',
+  });
   assert.equal(requests[0].url.searchParams.get('spec.kafka_cluster'), 'lkc-1');
   assert.equal(requests[0].url.searchParams.get('page_token'), 'p1');
   await client.getCatalogIntegration({ id: 'tci 1', environment: 'env-1', kafkaCluster: 'lkc-1' });
@@ -128,19 +250,31 @@ test('lists and manages catalog integrations', async () => {
   await client.createCatalogIntegration({ spec: integration.spec });
   assert.equal(requests[2].init.method, 'POST');
   assert.equal(requests[2].init.headers.get('content-type'), 'application/json');
-  await client.updateCatalogIntegration({ id: 'tci-1', environment: 'env-1', kafkaCluster: 'lkc-1' }, { spec: { display_name: 'new' } });
+  await client.updateCatalogIntegration(
+    { id: 'tci-1', environment: 'env-1', kafkaCluster: 'lkc-1' },
+    { spec: { display_name: 'new' } },
+  );
   assert.equal(requests[3].init.method, 'PATCH');
   await client.deleteCatalogIntegration({ id: 'tci-1', environment: 'env-1', kafkaCluster: 'lkc-1' });
   assert.equal(requests[4].init.method, 'DELETE');
 });
 
 test('collects catalog integration pages and rejects a repeated pagination link', async () => {
-  const { client, requests } = createClient((_url, _init, count) => jsonResponse({
-    api_version: 'tableflow/v1', kind: 'CatalogIntegrationList',
-    metadata: count === 1 ? { next: 'https://api.confluent.cloud/tableflow/v1/catalog-integrations?environment=e&spec.kafka_cluster=c&page_token=again' }
-      : { next: 'https://api.confluent.cloud/tableflow/v1/catalog-integrations?environment=e&spec.kafka_cluster=c&page_token=again' },
-    data: [integration],
-  }));
+  const { client, requests } = createClient((_url, _init, count) =>
+    jsonResponse({
+      api_version: 'tableflow/v1',
+      kind: 'CatalogIntegrationList',
+      metadata:
+        count === 1
+          ? {
+              next: 'https://api.confluent.cloud/tableflow/v1/catalog-integrations?environment=e&spec.kafka_cluster=c&page_token=again',
+            }
+          : {
+              next: 'https://api.confluent.cloud/tableflow/v1/catalog-integrations?environment=e&spec.kafka_cluster=c&page_token=again',
+            },
+      data: [integration],
+    }),
+  );
   await assert.rejects(
     client.listAllCatalogIntegrations({ environment: 'e', kafkaCluster: 'c', pageSize: 10 }),
     /repeated pagination link/u,
@@ -149,24 +283,75 @@ test('collects catalog integration pages and rejects a repeated pagination link'
   assert.equal(requests[1].url.searchParams.get('page_size'), null);
 });
 
+test('enforces the configured pagination page limit', async () => {
+  const { client, requests } = createClient(
+    () =>
+      jsonResponse({
+        api_version: 'tableflow/v1',
+        kind: 'RegionList',
+        metadata: { next: 'https://api.confluent.cloud/tableflow/v1/regions?page_token=next' },
+        data: [{ id: 'r1' }],
+      }),
+    { maxPages: 1 },
+  );
+  await assert.rejects(client.listAllRegions(), /pagination exceeded the 1-page limit/u);
+  assert.equal(requests.length, 1);
+});
+
+test('times out stalled requests and clears the request timer', async () => {
+  const { client, requests } = createClient(
+    (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
+      }),
+    { timeoutMs: 5 },
+  );
+  await assert.rejects(client.listRegions(), (error) => {
+    assert.match(error.message, /request timed out after 5 ms/u);
+    assert.equal(error.cause?.name, 'TimeoutError');
+    return true;
+  });
+  assert.equal(requests.length, 1);
+});
+
 test('validates pagination and required environment/cluster filters', async () => {
   const { client } = createClient(() => jsonResponse({ data: [] }));
   await assert.rejects(client.listRegions({ pageSize: 101 }), /between 1 and 100/u);
-  await assert.rejects(client.listTopics({ environment: '', kafkaCluster: 'lkc' }), /environment and kafkaCluster/u);
-  await assert.rejects(client.listCatalogIntegrations({ environment: 'env', kafkaCluster: ' ' }), /environment and kafkaCluster/u);
+  await assert.rejects(
+    client.listTopics({ environment: '', kafkaCluster: 'lkc' }),
+    /environment and kafkaCluster/u,
+  );
+  await assert.rejects(
+    client.listCatalogIntegrations({ environment: 'env', kafkaCluster: ' ' }),
+    /environment and kafkaCluster/u,
+  );
 });
 
 test('surfaces Confluent API errors and request/rate-limit headers', async () => {
-  const { client } = createClient(() => jsonResponse({ errors: [{
-    id: 'e1', status: '429', code: 'rate_limited', title: 'Slow down', detail: 'Wait a moment',
-    source: { parameter: 'page_size' },
-  }] }, 429, {
-    'x-request-id': 'request-1',
-    'retry-after': '7',
-    'x-ratelimit-limit': '100',
-    'x-ratelimit-remaining': '0',
-    'x-ratelimit-reset': '11',
-  }));
+  const { client } = createClient(() =>
+    jsonResponse(
+      {
+        errors: [
+          {
+            id: 'e1',
+            status: '429',
+            code: 'rate_limited',
+            title: 'Slow down',
+            detail: 'Wait a moment',
+            source: { parameter: 'page_size' },
+          },
+        ],
+      },
+      429,
+      {
+        'x-request-id': 'request-1',
+        'retry-after': '7',
+        'x-ratelimit-limit': '100',
+        'x-ratelimit-remaining': '0',
+        'x-ratelimit-reset': '11',
+      },
+    ),
+  );
   await assert.rejects(client.listRegions(), (error) => {
     assert.ok(error instanceof TableflowApiError);
     assert.equal(error.status, 429);
@@ -178,18 +363,23 @@ test('surfaces Confluent API errors and request/rate-limit headers', async () =>
     return true;
   });
   const noBody = createClient(() => new Response('plain failure', { status: 503 }));
-  await assert.rejects(noBody.client.listRegions(), (error) => error instanceof TableflowApiError && error.message === 'plain failure');
+  await assert.rejects(
+    noBody.client.listRegions(),
+    (error) => error instanceof TableflowApiError && error.message === 'plain failure',
+  );
 
-  const fallbackMessages = createClient(() => jsonResponse({ errors: [
-    { title: 'title fallback' },
-    { message: 'message fallback' },
-    { code: 'code fallback' },
-  ] }, 429, {
-    'retry-after': 'not-a-number',
-    'x-ratelimit-limit': 'Infinity',
-    'x-ratelimit-remaining': '12',
-    'x-ratelimit-reset': 'NaN',
-  }));
+  const fallbackMessages = createClient(() =>
+    jsonResponse(
+      { errors: [{ title: 'title fallback' }, { message: 'message fallback' }, { code: 'code fallback' }] },
+      429,
+      {
+        'retry-after': 'Definitely Not a Date',
+        'x-ratelimit-limit': 'Infinity',
+        'x-ratelimit-remaining': '12',
+        'x-ratelimit-reset': 'NaN',
+      },
+    ),
+  );
   await assert.rejects(fallbackMessages.client.listRegions(), (error) => {
     assert.equal(error.message, 'title fallback; message fallback; code fallback');
     assert.equal(error.retryAfter, undefined);
@@ -197,21 +387,70 @@ test('surfaces Confluent API errors and request/rate-limit headers', async () =>
     return true;
   });
 
+  const dateRetry = createClient(() =>
+    jsonResponse({ errors: [] }, 429, {
+      'retry-after': 'Wed, 21 Oct 2015 07:28:00 GMT',
+    }),
+  );
+  await assert.rejects(dateRetry.client.listRegions(), (error) => {
+    assert.equal(error.retryAfter, 0);
+    return true;
+  });
+
   const emptyBody = createClient(() => new Response(null, { status: 500 }));
-  await assert.rejects(emptyBody.client.listRegions(), (error) =>
-    error instanceof TableflowApiError && error.message === 'Confluent Tableflow API returned HTTP 500');
+  await assert.rejects(
+    emptyBody.client.listRegions(),
+    (error) =>
+      error instanceof TableflowApiError && error.message === 'Confluent Tableflow API returned HTTP 500',
+  );
 
   const invalidIssues = createClient(() => jsonResponse({ errors: 'not-an-array' }, 400));
-  await assert.rejects(invalidIssues.client.listRegions(), (error) =>
-    error instanceof TableflowApiError && error.errors.length === 0);
+  await assert.rejects(
+    invalidIssues.client.listRegions(),
+    (error) => error instanceof TableflowApiError && error.errors.length === 0,
+  );
 });
 
 test('passes request cancellation and user headers to fetch', async () => {
   const controller = new AbortController();
-  const { client, requests } = createClient(() => jsonResponse({ data: [] }), {
+  const { client, requests } = createClient(() => jsonResponse({ data: [], metadata: {} }), {
     headers: { 'x-tenant': 'analytics' },
   });
   await client.listRegions({}, { signal: controller.signal });
-  assert.equal(requests[0].init.signal, controller.signal);
+  assert.notStrictEqual(requests[0].init.signal, controller.signal);
+  controller.abort(new Error('caller cancelled'));
+  assert.equal(requests[0].init.signal.aborted, true);
+  assert.equal(requests[0].init.signal.reason.message, 'caller cancelled');
   assert.equal(requests[0].init.headers.get('x-tenant'), 'analytics');
+});
+
+test('rejects malformed successful responses and invalid list pages', async () => {
+  for (const response of [
+    () => new Response('not JSON'),
+    () => jsonResponse(null),
+    () => jsonResponse([]),
+    () => new Response(null, { status: 204 }),
+  ]) {
+    const { client } = createClient(response);
+    await assert.rejects(client.getTopic({ displayName: 'orders', environment: 'e', kafkaCluster: 'c' }), {
+      message: /invalid JSON response/u,
+    });
+  }
+  for (const page of [{}, { data: [], metadata: null }, { data: [], metadata: { next: 42 } }]) {
+    const { client } = createClient(() => jsonResponse(page));
+    await assert.rejects(client.listRegions(), /invalid list response/u);
+    await assert.rejects(client.listAllRegions(), /invalid list response/u);
+  }
+  const { client } = createClient((_url, _init, count) =>
+    jsonResponse(count === 1 ? { data: [], metadata: { next: '/tableflow/v1/regions?page=2' } } : {}),
+  );
+  await assert.rejects(client.listAllRegions(), /invalid list response/u);
+});
+
+test('preserves fetch failures when the caller did not cancel the request', async () => {
+  const failure = new Error('connection reset');
+  const { client } = createClient(() => {
+    throw failure;
+  });
+  await assert.rejects(client.listRegions(), (error) => error === failure);
 });
