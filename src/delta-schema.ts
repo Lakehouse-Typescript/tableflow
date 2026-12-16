@@ -22,21 +22,31 @@ function primitiveToDelta(type: string): string {
   if (type.startsWith('decimal(')) return deltaDecimalType(type);
   if (type.startsWith('fixed[')) return 'binary';
   switch (type) {
-    case 'boolean': return 'boolean';
-    case 'int': return 'integer';
+    case 'boolean':
+      return 'boolean';
+    case 'int':
+      return 'integer';
     case 'long':
     case 'time':
     case 'timestamp_ns':
-    case 'timestamptz_ns': return 'long';
-    case 'float': return 'float';
-    case 'double': return 'double';
-    case 'date': return 'date';
-    case 'timestamp': return 'timestamp_ntz';
-    case 'timestamptz': return 'timestamp';
+    case 'timestamptz_ns':
+      return 'long';
+    case 'float':
+      return 'float';
+    case 'double':
+      return 'double';
+    case 'date':
+      return 'date';
+    case 'timestamp':
+      return 'timestamp_ntz';
+    case 'timestamptz':
+      return 'timestamp';
     case 'string':
     case 'uuid':
-    case 'unknown': return 'string';
-    case 'binary': return 'binary';
+    case 'unknown':
+      return 'string';
+    case 'binary':
+      return 'binary';
     default:
       throw invalidSchema(`Iceberg type '${type}' cannot be represented in a Delta schema`);
   }
@@ -99,8 +109,14 @@ function deltaDecimalType(value: string): string {
   if (!match) throw invalidSchema(`Delta decimal type '${value}' is invalid`);
   const precision = Number(match[1]);
   const scale = Number(match[2]);
-  if (!Number.isSafeInteger(precision) || precision < 1 || precision > 38 ||
-    !Number.isSafeInteger(scale) || scale < 0 || scale > precision) {
+  if (
+    !Number.isSafeInteger(precision) ||
+    precision < 1 ||
+    precision > 38 ||
+    !Number.isSafeInteger(scale) ||
+    scale < 0 ||
+    scale > precision
+  ) {
     throw invalidSchema(`Delta decimal type '${value}' is outside the supported precision and scale range`);
   }
   return `decimal(${precision},${scale})`;
@@ -155,23 +171,35 @@ function deltaSchemaShape(value: unknown): string {
   if (schema?.['type'] !== 'struct' || !Array.isArray(schema['fields'])) {
     throw invalidSchema('Delta schemaString must describe a struct');
   }
-  const fields = schema['fields'].map(deltaFieldShape).sort((left, right) => left.name.localeCompare(right.name));
+  const fields = schema['fields']
+    .map(deltaFieldShape)
+    .sort((left, right) => left.name.localeCompare(right.name));
   return JSON.stringify({ type: 'struct', fields });
 }
 
 function deltaTypeToIceberg(value: unknown): TypeDefinition {
   if (typeof value === 'string') {
     switch (value) {
-      case 'boolean': return 'boolean';
-      case 'integer': return 'int';
-      case 'long': return 'long';
-      case 'float': return 'float';
-      case 'double': return 'double';
-      case 'date': return 'date';
-      case 'timestamp': return 'timestamptz';
-      case 'timestamp_ntz': return 'timestamp';
-      case 'string': return 'string';
-      case 'binary': return 'binary';
+      case 'boolean':
+        return 'boolean';
+      case 'integer':
+        return 'int';
+      case 'long':
+        return 'long';
+      case 'float':
+        return 'float';
+      case 'double':
+        return 'double';
+      case 'date':
+        return 'date';
+      case 'timestamp':
+        return 'timestamptz';
+      case 'timestamp_ntz':
+        return 'timestamp';
+      case 'string':
+        return 'string';
+      case 'binary':
+        return 'binary';
       default:
         if (/^decimal\(/iu.test(value)) return deltaDecimalType(value) as TypeDefinition;
         throw invalidSchema(`Delta type '${value}' is not supported by this materializer`);
@@ -222,19 +250,25 @@ function parseStoredIcebergSchema(value: unknown): Schema | undefined {
     return undefined;
   }
   const record = object(parsed);
-  if (!record || !Array.isArray(record['fields']) ||
+  if (
+    !record ||
+    !Array.isArray(record['fields']) ||
     !record['fields'].every((field) => {
       const item = object(field);
-      return item && typeof item['name'] === 'string' && Number.isInteger(item['id']) &&
-        typeof item['required'] === 'boolean' && item['type'] !== undefined;
-    })) return undefined;
+      return (
+        item &&
+        typeof item['name'] === 'string' &&
+        Number.isInteger(item['id']) &&
+        typeof item['required'] === 'boolean' &&
+        item['type'] !== undefined
+      );
+    })
+  )
+    return undefined;
   return parsed as Schema;
 }
 
-export function icebergSchemaFromDelta(
-  schemaString: string,
-  storedIcebergSchema?: string,
-): Schema {
+export function icebergSchemaFromDelta(schemaString: string, storedIcebergSchema?: string): Schema {
   const stored = parseStoredIcebergSchema(storedIcebergSchema);
   let parsed: unknown;
   try {
@@ -275,10 +309,12 @@ function typeShape(type: IcebergType): unknown {
   if (type.type === 'struct') {
     return {
       type: 'struct',
-      fields: type.fields.map((field) => ({
-        name: field.name,
-        type: typeShape(field.type),
-      })).sort((left, right) => left.name.localeCompare(right.name)),
+      fields: type.fields
+        .map((field) => ({
+          name: field.name,
+          type: typeShape(field.type),
+        }))
+        .sort((left, right) => left.name.localeCompare(right.name)),
     };
   }
   if (type.type === 'list') {
@@ -314,7 +350,10 @@ function mergeTypeByName(existing: IcebergType, incoming: IcebergType, path: str
       fields: existing.fields.map((field) => {
         const next = nextFields.get(field.name);
         if (!next) {
-          throw new TableflowError('SCHEMA_EVOLUTION_REQUIRED', `Nested Delta field '${path}.${field.name}' was dropped`);
+          throw new TableflowError(
+            'SCHEMA_EVOLUTION_REQUIRED',
+            `Nested Delta field '${path}.${field.name}' was dropped`,
+          );
         }
         return {
           ...field,

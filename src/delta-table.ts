@@ -1,10 +1,24 @@
 import { randomUUID } from 'node:crypto';
-import { decodeParquet, encodeParquet } from 'iceberg-typescript/parquet';
-import { defineSchema } from 'iceberg-typescript';
-import type { FieldDefinition, IcebergType, Schema } from 'iceberg-typescript';
+import { decodeParquet, decodeParquetFile, encodeParquet } from 'iceberg-typescript/parquet';
+import type { IcebergType, Schema } from 'iceberg-typescript';
 import type { WritableFileIO } from 'iceberg-typescript/storage';
 import { parseLosslessJson } from './confluent-json.js';
 import { TableflowError } from './errors.js';
+import {
+  MERGE_FILE_ROWS,
+  MERGE_BUCKET_TAG,
+  mergeBucket,
+  mergeStats,
+  statsProveNoMergeMatch,
+  type DeltaMergeTarget,
+} from './delta-merge.js';
+import {
+  checkpointActions,
+  checkpointNumber,
+  checkpointSignedNumber,
+  DELTA_CHECKPOINT_SCHEMA,
+  parquetNameMapping,
+} from './delta-checkpoint.js';
 import {
   deltaSchemaFromIceberg,
   deltaSchemaMetadata,
@@ -30,11 +44,19 @@ export interface DeltaSourceOffset {
 
 export interface DeltaTableWriterOptions {
   location: string;
-  fileIO: WritableFileIO;
+  fileIO: DeltaFileIO;
   appId: string;
   sourceTopic?: string;
   sourceClusterId?: string;
   allowUncheckpointedExistingTable?: boolean;
+  onCheckpointError?: (error: unknown) => void;
+}
+
+export interface DeltaFileIO extends WritableFileIO {
+  /** Atomically creates an immutable object, returning false when it already exists. */
+  writeIfAbsent(location: string, bytes: Uint8Array, signal?: AbortSignal): Promise<boolean>;
+  /** Atomically replaces a checkpoint hint when the storage provider supports it. */
+  replace?(location: string, bytes: Uint8Array, signal?: AbortSignal): Promise<void>;
 }
 
 interface DeltaSourceMarker {
@@ -73,6 +95,7 @@ interface DeltaAddFile {
   modificationTime: number;
   dataChange: boolean;
   stats?: string;
+  tags?: Record<string, string>;
 }
 
 export interface DeltaTableSnapshot {
@@ -81,6 +104,8 @@ export interface DeltaTableSnapshot {
   metadata: DeltaMetadata;
   protocol: DeltaProtocol;
   activeFiles: readonly DeltaAddFile[];
+  removedFiles: readonly Record<string, unknown>[];
+  transactions: readonly Record<string, unknown>[];
   sourceOffsets: ReadonlyMap<string, DeltaSourceOffset>;
   sourceTxnOffsets: ReadonlyMap<string, DeltaSourceOffset>;
   hasMaterializerTransaction: boolean;
@@ -96,6 +121,8 @@ interface MutableDeltaSnapshot {
   metadata: DeltaMetadata | undefined;
   protocol: DeltaProtocol | undefined;
   activeFiles: Map<string, DeltaAddFile>;
+  removedFiles: Map<string, Record<string, unknown>>;
+  transactions: Map<string, Record<string, unknown>>;
   sourceOffsets: Map<string, DeltaSourceOffset>;
   sourceTxnOffsets: Map<string, DeltaSourceOffset>;
   hasMaterializerTransaction: boolean;
@@ -110,8 +137,10 @@ interface BuiltActions {
   stagedPaths: string[];
 }
 
-interface DeltaMergeTarget {
-  partition: number;
+class DeltaCheckpointError extends Error {
+  constructor(version: bigint, cause: unknown) {
+    super(`Delta version ${version} committed, but its checkpoint could not be written`, { cause });
+  }
 }
 
 function object(value: unknown): Record<string, unknown> | undefined {
@@ -128,12 +157,11 @@ function mapObject(value: unknown): Record<string, unknown> | undefined {
   return object(value);
 }
 
-function logError(message: string, cause?: unknown): TableflowError {
-  return new TableflowError(
-    'MATERIALIZATION_FAILED',
-    message,
-    cause instanceof Error ? { cause } : undefined,
-  );
+function logError(message: string, cause?: unknown, retryable = false): TableflowError {
+  return new TableflowError('MATERIALIZATION_FAILED', message, {
+    ...(cause instanceof Error && { cause }),
+    retryable,
+  });
 }
 
 function decodeUtf8(input: Uint8Array, label: string): string {
@@ -153,14 +181,17 @@ function isMissingFileError(error: unknown): boolean {
     if (!value) return false;
     const metadata = object(value['$metadata']);
     const response = object(value['$response']);
-    const status = value['status'] ?? value['statusCode'] ??
-      metadata?.['httpStatusCode'] ?? response?.['statusCode'];
+    const status =
+      value['status'] ?? value['statusCode'] ?? metadata?.['httpStatusCode'] ?? response?.['statusCode'];
     const message = value['message'];
     if (
-      value['code'] === 'ENOENT' || value['code'] === 'ENOTDIR' ||
+      value['code'] === 'ENOENT' ||
+      value['code'] === 'ENOTDIR' ||
       value['code'] === 'FILE_NOT_FOUND' ||
-      value['icebergCode'] === 'FILE_NOT_FOUND' || status === 404 ||
-      value['name'] === 'NoSuchKey' || value['name'] === 'NotFound' ||
+      value['icebergCode'] === 'FILE_NOT_FOUND' ||
+      status === 404 ||
+      value['name'] === 'NoSuchKey' ||
+      value['name'] === 'NotFound' ||
       (typeof message === 'string' && /\b(?:ENOENT|ENOTDIR|404)\b/.test(message))
     ) {
       return true;
@@ -178,10 +209,7 @@ function sourceTxnAppId(topic: string, partition: number): string {
   return `${SOURCE_TXN_PREFIX}${encodeURIComponent(topic)}:${partition}`;
 }
 
-function mergeSourceTransaction(
-  target: Map<string, DeltaSourceOffset>,
-  value: unknown,
-): void {
+function mergeSourceTransaction(target: Map<string, DeltaSourceOffset>, value: unknown): void {
   const txn = object(value);
   if (typeof txn?.['appId'] !== 'string') return;
   const match = /^tableflow-source:([^:]+):(\d+)$/u.exec(txn['appId']);
@@ -207,8 +235,7 @@ function mergeSourceTransaction(
   if (!topic || !Number.isSafeInteger(partition) || partition < 0) return;
   const sourceOffset: DeltaSourceOffset = { topic, partition, nextOffset };
   const key = offsetKey(topic, partition);
-  const previous = target.get(key);
-  if (!previous || sourceOffset.nextOffset > previous.nextOffset) target.set(key, sourceOffset);
+  target.set(key, sourceOffset);
 }
 
 function transactionVersion(value: unknown): bigint | undefined {
@@ -228,7 +255,9 @@ function sourceTransactionActions(
   next: ReadonlyMap<string, DeltaSourceOffset>,
 ): Record<string, unknown>[] {
   return [...next.values()]
-    .filter((offset) => (persisted.get(offsetKey(offset.topic, offset.partition))?.nextOffset ?? -1n) < offset.nextOffset)
+    .filter(
+      (offset) => persisted.get(offsetKey(offset.topic, offset.partition))?.nextOffset !== offset.nextOffset,
+    )
     .sort((left, right) => left.topic.localeCompare(right.topic) || left.partition - right.partition)
     .map((offset) => ({
       txn: {
@@ -239,18 +268,31 @@ function sourceTransactionActions(
     }));
 }
 
-function sourceCheckpointMovedBackwards(
-  previous: DeltaTableSnapshot,
-  current: DeltaTableSnapshot,
-): boolean {
-  if ((!previous.sourceOffsetsReset && current.sourceOffsetsReset) ||
+function sourceCheckpointMovedBackwards(previous: DeltaTableSnapshot, current: DeltaTableSnapshot): boolean {
+  if (
+    (!previous.sourceOffsetsReset && current.sourceOffsetsReset) ||
     (previous.hasMaterializerTransaction && !current.hasMaterializerTransaction) ||
-    (previous.hasSourceOffsetFormatMarker && !current.hasSourceOffsetFormatMarker)) {
+    (previous.hasSourceOffsetFormatMarker && !current.hasSourceOffsetFormatMarker)
+  ) {
     return true;
   }
   for (const [key, offset] of previous.sourceOffsets) {
     const next = current.sourceOffsets.get(key);
     if (!next || next.nextOffset < offset.nextOffset) return true;
+  }
+  return false;
+}
+
+function hasPartialBatchOverlap(
+  starting: DeltaTableSnapshot,
+  latest: DeltaTableSnapshot,
+  checkpoint: ReadonlyMap<string, DeltaSourceOffset>,
+): boolean {
+  for (const [key, target] of checkpoint) {
+    const startingOffset = starting.sourceOffsets.get(key)?.nextOffset ?? -1n;
+    if (target.nextOffset <= startingOffset) continue;
+    const latestOffset = latest.sourceOffsets.get(key)?.nextOffset;
+    if (latestOffset !== undefined && latestOffset > startingOffset) return true;
   }
   return false;
 }
@@ -265,7 +307,7 @@ function deltaParquetType(type: IcebergType): IcebergType {
           ? 'string'
           : type.startsWith('fixed[')
             ? 'binary'
-      : type;
+            : type;
   }
   if (type.type === 'struct') {
     return {
@@ -290,116 +332,6 @@ function deltaParquetSchema(schema: Schema): Schema {
   };
 }
 
-const checkpointStringMap = {
-  type: 'map',
-  key: 'string',
-  value: 'string',
-  valueRequired: false,
-} as const;
-
-const DELTA_CHECKPOINT_SCHEMA = defineSchema([
-  {
-    name: 'metaData',
-    required: false,
-    type: {
-      type: 'struct',
-      fields: [
-        { name: 'id', type: 'string', required: false },
-        {
-          name: 'format',
-          type: {
-            type: 'struct',
-            fields: [
-              { name: 'provider', type: 'string', required: false },
-              { name: 'options', type: checkpointStringMap, required: false },
-            ],
-          },
-          required: false,
-        },
-        { name: 'schemaString', type: 'string', required: false },
-        {
-          name: 'partitionColumns',
-          type: { type: 'list', element: 'string', elementRequired: false },
-          required: false,
-        },
-        { name: 'configuration', type: checkpointStringMap, required: false },
-        { name: 'createdTime', type: 'long', required: false },
-      ],
-    },
-  },
-  {
-    name: 'protocol',
-    required: false,
-    type: {
-      type: 'struct',
-      fields: [
-        { name: 'minReaderVersion', type: 'int', required: false },
-        { name: 'minWriterVersion', type: 'int', required: false },
-        {
-          name: 'readerFeatures',
-          type: { type: 'list', element: 'string', elementRequired: false },
-          required: false,
-        },
-        {
-          name: 'writerFeatures',
-          type: { type: 'list', element: 'string', elementRequired: false },
-          required: false,
-        },
-      ],
-    },
-  },
-  {
-    name: 'txn',
-    required: false,
-    type: {
-      type: 'struct',
-      fields: [
-        { name: 'appId', type: 'string', required: false },
-        { name: 'version', type: 'long', required: false },
-      ],
-    },
-  },
-  {
-    name: 'add',
-    required: false,
-    type: {
-      type: 'struct',
-      fields: [
-        { name: 'path', type: 'string', required: false },
-        { name: 'partitionValues', type: checkpointStringMap, required: false },
-        { name: 'size', type: 'long', required: false },
-        { name: 'modificationTime', type: 'long', required: false },
-        { name: 'dataChange', type: 'boolean', required: false },
-        { name: 'stats', type: 'string', required: false },
-      ],
-    },
-  },
-  {
-    name: 'checkpointMetadata',
-    required: false,
-    type: {
-      type: 'struct',
-      fields: [
-        { name: 'version', type: 'long', required: false },
-        { name: 'tags', type: checkpointStringMap, required: false },
-      ],
-    },
-  },
-  {
-    name: 'sidecar',
-    required: false,
-    type: {
-      type: 'struct',
-      fields: [
-        { name: 'path', type: 'string', required: false },
-        { name: 'sizeInBytes', type: 'long', required: false },
-        { name: 'modificationTime', type: 'long', required: false },
-        { name: 'tags', type: checkpointStringMap, required: false },
-      ],
-    },
-  },
-] satisfies FieldDefinition[]);
-
 function hasTimestampWithoutTimezone(type: IcebergType): boolean {
   if (typeof type === 'string') return type === 'timestamp';
   if (type.type === 'struct') return type.fields.some((field) => hasTimestampWithoutTimezone(field.type));
@@ -407,10 +339,7 @@ function hasTimestampWithoutTimezone(type: IcebergType): boolean {
   return hasTimestampWithoutTimezone(type.key) || hasTimestampWithoutTimezone(type.value);
 }
 
-function protocolForSchema(
-  current: DeltaProtocol | undefined,
-  schema: Schema,
-): DeltaProtocol {
+function protocolForSchema(current: DeltaProtocol | undefined, schema: Schema): DeltaProtocol {
   if (!schema.fields.some((field) => hasTimestampWithoutTimezone(field.type))) {
     return current ?? { minReaderVersion: 1, minWriterVersion: 2 };
   }
@@ -432,77 +361,35 @@ function commitName(version: bigint): string {
 
 function stringifyActions(actions: readonly Record<string, unknown>[]): Uint8Array {
   const marker = `__tableflow_bigint_${randomUUID()}_`;
-  const text = actions.map((action) => JSON.stringify(action, (_key, value: unknown) =>
-    typeof value === 'bigint' ? `${marker}${value.toString()}__` : value,
-  ).replace(new RegExp(`"${marker}(-?\\d+)__"`, 'gu'), '$1')).join('\n');
+  const text = actions
+    .map((action) =>
+      JSON.stringify(action, (_key, value: unknown) =>
+        typeof value === 'bigint' ? `${marker}${value.toString()}__` : value,
+      ).replace(new RegExp(`"${marker}(-?\\d+)__"`, 'gu'), '$1'),
+    )
+    .join('\n');
   return new TextEncoder().encode(`${text}\n`);
 }
 
-function statsProveNoMergeMatch(
-  file: DeltaAddFile,
-  targets: readonly DeltaMergeTarget[],
-  partitionColumn: string,
-): boolean {
-  if (!file.stats || targets.length === 0) return false;
-  let stats: Record<string, unknown> | undefined;
-  try {
-    stats = object(JSON.parse(file.stats) as unknown);
-  } catch {
-    return false;
-  }
-  const minimum = object(stats?.['minValues']);
-  const maximum = object(stats?.['maxValues']);
-  const minimumPartition = minimum?.[partitionColumn];
-  const maximumPartition = maximum?.[partitionColumn];
-  if (typeof minimumPartition !== 'number' || typeof maximumPartition !== 'number' ||
-    !Number.isSafeInteger(minimumPartition) || !Number.isSafeInteger(maximumPartition) ||
-    minimumPartition > maximumPartition) {
-    return false;
-  }
-  for (const target of targets) {
-    if (target.partition >= minimumPartition && target.partition <= maximumPartition) return false;
-  }
-  return true;
-}
-
-function mergeStats(
-  rows: readonly Record<string, unknown>[],
-  mergeColumns: readonly [string, string],
-): string | undefined {
-  const keys = rows.map((row) => row[mergeColumns[0]]);
-  const partitions = rows.map((row) => row[mergeColumns[1]]);
-  if (keys.some((key) => typeof key !== 'string') ||
-    partitions.some((partition) => typeof partition !== 'number' || !Number.isSafeInteger(partition))) {
-    return undefined;
-  }
-  const keyValues = keys as string[];
-  const partitionValues = partitions as number[];
-  const minKey = keyValues.reduce((min, key) => key < min ? key : min);
-  const maxKey = keyValues.reduce((max, key) => key > max ? key : max);
-  const minPartition = partitionValues.reduce((min, partition) => Math.min(min, partition));
-  const maxPartition = partitionValues.reduce((max, partition) => Math.max(max, partition));
-  return JSON.stringify({
-    numRecords: rows.length,
-    minValues: { [mergeColumns[0]]: minKey, [mergeColumns[1]]: minPartition },
-    maxValues: { [mergeColumns[0]]: maxKey, [mergeColumns[1]]: maxPartition },
-    nullCount: { [mergeColumns[0]]: 0, [mergeColumns[1]]: 0 },
-  });
-}
-
 function parseCommit(text: string): Record<string, unknown>[] {
-  const actions = text.split(/\r?\n/u).filter((line) => line.trim().length > 0).map((line) => {
-    let parsed: unknown;
-    try {
-      parsed = parseLosslessJson(line);
-    } catch (cause) {
-      throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta transaction log contains invalid JSON', { cause });
-    }
-    const action = object(parsed);
-    if (!action) {
-      throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta transaction log action must be an object');
-    }
-    return action;
-  });
+  const actions = text
+    .split(/\r?\n/u)
+    .filter((line) => line.trim().length > 0)
+    .map((line) => {
+      let parsed: unknown;
+      try {
+        parsed = parseLosslessJson(line);
+      } catch (cause) {
+        throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta transaction log contains invalid JSON', {
+          cause,
+        });
+      }
+      const action = object(parsed);
+      if (!action) {
+        throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta transaction log action must be an object');
+      }
+      return action;
+    });
   if (actions.length === 0) {
     throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta transaction log commit has no actions');
   }
@@ -519,10 +406,7 @@ function checkpointCovers(
   return true;
 }
 
-function mergeOffsetCheckpoint(
-  target: Map<string, DeltaSourceOffset>,
-  encoded: unknown,
-): void {
+function mergeOffsetCheckpoint(target: Map<string, DeltaSourceOffset>, encoded: unknown): void {
   if (typeof encoded !== 'string') return;
   let parsed: unknown;
   try {
@@ -535,9 +419,13 @@ function mergeOffsetCheckpoint(
   }
   for (const value of parsed) {
     const item = object(value);
-    if (typeof item?.['topic'] !== 'string' || !Number.isSafeInteger(item['partition']) ||
-      (item['partition'] as number) < 0 || typeof item['nextOffset'] !== 'string' ||
-      !/^\d+$/u.test(item['nextOffset'])) {
+    if (
+      typeof item?.['topic'] !== 'string' ||
+      !Number.isSafeInteger(item['partition']) ||
+      (item['partition'] as number) < 0 ||
+      typeof item['nextOffset'] !== 'string' ||
+      !/^\d+$/u.test(item['nextOffset'])
+    ) {
       throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta source checkpoint has invalid coordinates');
     }
     const offset: DeltaSourceOffset = {
@@ -551,10 +439,7 @@ function mergeOffsetCheckpoint(
   }
 }
 
-function replaceOffsetCheckpoint(
-  target: Map<string, DeltaSourceOffset>,
-  encoded: unknown,
-): void {
+function replaceOffsetCheckpoint(target: Map<string, DeltaSourceOffset>, encoded: unknown): void {
   if (typeof encoded !== 'string') {
     throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta source checkpoint must be a string');
   }
@@ -570,9 +455,14 @@ function replaceOffsetCheckpoint(
   const offsets = new Map<string, DeltaSourceOffset>();
   for (const value of parsed) {
     const item = object(value);
-    if (typeof item?.['topic'] !== 'string' || !item['topic'] ||
-      !Number.isSafeInteger(item['partition']) || (item['partition'] as number) < 0 ||
-      typeof item['nextOffset'] !== 'string' || !/^\d+$/u.test(item['nextOffset'])) {
+    if (
+      typeof item?.['topic'] !== 'string' ||
+      !item['topic'] ||
+      !Number.isSafeInteger(item['partition']) ||
+      (item['partition'] as number) < 0 ||
+      typeof item['nextOffset'] !== 'string' ||
+      !/^\d+$/u.test(item['nextOffset'])
+    ) {
       throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta source checkpoint has invalid coordinates');
     }
     const offset: DeltaSourceOffset = {
@@ -582,7 +472,10 @@ function replaceOffsetCheckpoint(
     };
     const key = offsetKey(offset.topic, offset.partition);
     if (offsets.has(key)) {
-      throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta source checkpoint contains duplicate partitions');
+      throw new TableflowError(
+        'KAFKA_RECORD_INVALID',
+        'Delta source checkpoint contains duplicate partitions',
+      );
     }
     offsets.set(key, offset);
   }
@@ -603,9 +496,11 @@ function mergeSourceOffsets(
 }
 
 function encodeOffsetCheckpoint(offsets: ReadonlyMap<string, DeltaSourceOffset>): string {
-  return JSON.stringify([...offsets.values()]
-    .sort((left, right) => left.topic.localeCompare(right.topic) || left.partition - right.partition)
-    .map(({ topic, partition, nextOffset }) => ({ topic, partition, nextOffset: nextOffset.toString() })));
+  return JSON.stringify(
+    [...offsets.values()]
+      .sort((left, right) => left.topic.localeCompare(right.topic) || left.partition - right.partition)
+      .map(({ topic, partition, nextOffset }) => ({ topic, partition, nextOffset: nextOffset.toString() })),
+  );
 }
 
 function validateMetadata(value: unknown): DeltaMetadata {
@@ -614,18 +509,26 @@ function validateMetadata(value: unknown): DeltaMetadata {
   const options = mapObject(format?.['options']);
   const configuration = mapObject(metadata?.['configuration']);
   const createdTime = metadata?.['createdTime'];
-  const validCreatedTime = typeof createdTime === 'bigint'
-    ? createdTime >= -(1n << 63n) && createdTime <= (1n << 63n) - 1n
-    : Number.isSafeInteger(createdTime);
-  if (typeof metadata?.['id'] !== 'string' || typeof metadata['schemaString'] !== 'string' ||
+  const validCreatedTime =
+    typeof createdTime === 'bigint'
+      ? createdTime >= -(1n << 63n) && createdTime <= (1n << 63n) - 1n
+      : Number.isSafeInteger(createdTime);
+  if (
+    typeof metadata?.['id'] !== 'string' ||
+    typeof metadata['schemaString'] !== 'string' ||
     !Array.isArray(metadata['partitionColumns']) ||
     !metadata['partitionColumns'].every((column) => typeof column === 'string') ||
     (metadata['name'] !== undefined && metadata['name'] !== null && typeof metadata['name'] !== 'string') ||
-    (metadata['description'] !== undefined && metadata['description'] !== null && typeof metadata['description'] !== 'string') ||
+    (metadata['description'] !== undefined &&
+      metadata['description'] !== null &&
+      typeof metadata['description'] !== 'string') ||
     (createdTime !== undefined && createdTime !== null && !validCreatedTime) ||
-    typeof format?.['provider'] !== 'string' || !options ||
-    !Object.values(options).every((item) => typeof item === 'string') || !configuration ||
-    !Object.entries(configuration).every(([key, item]) => typeof key === 'string' && typeof item === 'string')) {
+    typeof format?.['provider'] !== 'string' ||
+    !options ||
+    !Object.values(options).every((item) => typeof item === 'string') ||
+    !configuration ||
+    !Object.entries(configuration).every(([key, item]) => typeof key === 'string' && typeof item === 'string')
+  ) {
     throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta metadata action has invalid fields');
   }
   return {
@@ -639,26 +542,42 @@ function validateMetadata(value: unknown): DeltaMetadata {
     schemaString: metadata['schemaString'],
     partitionColumns: metadata['partitionColumns'] as string[],
     configuration: configuration as Record<string, string>,
-    ...((typeof createdTime === 'number' && Number.isSafeInteger(createdTime) ||
+    ...(((typeof createdTime === 'number' && Number.isSafeInteger(createdTime)) ||
       typeof createdTime === 'bigint') && { createdTime }),
   };
 }
 
 function validateProtocol(value: unknown): DeltaProtocol {
   const protocol = object(value);
-  if (!protocol || !Number.isSafeInteger(protocol['minReaderVersion']) ||
+  if (
+    !protocol ||
+    !Number.isSafeInteger(protocol['minReaderVersion']) ||
     (protocol['minReaderVersion'] as number) < 1 ||
     !Number.isSafeInteger(protocol['minWriterVersion']) ||
-    (protocol['minWriterVersion'] as number) < 1) {
+    (protocol['minWriterVersion'] as number) < 1
+  ) {
     throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta protocol action has invalid versions');
   }
   const readerFeatures = protocol['readerFeatures'];
   const writerFeatures = protocol['writerFeatures'];
-  if ((readerFeatures !== undefined && (!Array.isArray(readerFeatures) ||
-      !readerFeatures.every((feature) => typeof feature === 'string'))) ||
-    (writerFeatures !== undefined && (!Array.isArray(writerFeatures) ||
-      !writerFeatures.every((feature) => typeof feature === 'string')))) {
+  if (
+    (readerFeatures !== undefined &&
+      (!Array.isArray(readerFeatures) || !readerFeatures.every((feature) => typeof feature === 'string'))) ||
+    (writerFeatures !== undefined &&
+      (!Array.isArray(writerFeatures) || !writerFeatures.every((feature) => typeof feature === 'string')))
+  ) {
     throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta protocol action has invalid feature lists');
+  }
+  if (
+    (readerFeatures !== undefined && protocol['minReaderVersion'] !== 3) ||
+    (writerFeatures !== undefined && protocol['minWriterVersion'] !== 7) ||
+    (protocol['minReaderVersion'] === 3 && readerFeatures === undefined) ||
+    (protocol['minWriterVersion'] === 7 && writerFeatures === undefined)
+  ) {
+    throw new TableflowError(
+      'KAFKA_RECORD_INVALID',
+      'Delta protocol feature lists do not match its protocol versions',
+    );
   }
   return {
     minReaderVersion: protocol['minReaderVersion'] as number,
@@ -675,10 +594,7 @@ function deltaBooleanProperty(configuration: Readonly<Record<string, string>>, p
   if (values.length === 0) return false;
   if (values.includes('true')) return true;
   if (values.every((value) => value === 'false')) return false;
-  throw new TableflowError(
-    'SCHEMA_UNSUPPORTED',
-    `Delta property '${property}' has an invalid boolean value`,
-  );
+  throw new TableflowError('SCHEMA_UNSUPPORTED', `Delta property '${property}' has an invalid boolean value`);
 }
 
 function inspectDeltaSchema(schemaString: string): {
@@ -737,14 +653,23 @@ function validateDeltaCapabilities(snapshot: {
   }
   const readerFeatures = protocol.readerFeatures ?? [];
   const writerFeatures = protocol.writerFeatures ?? [];
-  const timestampNtzEnabled = readerFeatures.includes('timestampNtz') &&
+  const timestampNtzEnabled =
+    readerFeatures.includes('timestampNtz') &&
     writerFeatures.includes('timestampNtz') &&
-    protocol.minReaderVersion === 3 && protocol.minWriterVersion === 7;
-  const legacyProtocol = protocol.minReaderVersion === 1 && protocol.minWriterVersion === 2 &&
-    readerFeatures.length === 0 && writerFeatures.length === 0;
-  if (!legacyProtocol && (!timestampNtzEnabled ||
-    readerFeatures.some((feature) => feature !== 'timestampNtz') ||
-    writerFeatures.some((feature) => feature !== 'timestampNtz'))) {
+    protocol.minReaderVersion === 3 &&
+    protocol.minWriterVersion === 7;
+  const legacyProtocol =
+    readerFeatures.length === 0 &&
+    writerFeatures.length === 0 &&
+    ((protocol.minReaderVersion === 1 && protocol.minWriterVersion >= 2 && protocol.minWriterVersion <= 4) ||
+      (protocol.minReaderVersion === 2 && protocol.minWriterVersion >= 5 && protocol.minWriterVersion <= 6));
+  const featureProtocol =
+    protocol.minWriterVersion === 7 &&
+    (protocol.minReaderVersion === 2 || protocol.minReaderVersion === 3) &&
+    readerFeatures.every((feature) => feature === 'timestampNtz') &&
+    writerFeatures.every((feature) => feature === 'timestampNtz' || feature === 'appendOnly') &&
+    readerFeatures.includes('timestampNtz') === writerFeatures.includes('timestampNtz');
+  if (!legacyProtocol && !featureProtocol) {
     throw new TableflowError(
       'SCHEMA_UNSUPPORTED',
       `Delta protocol ${protocol.minReaderVersion}/${protocol.minWriterVersion} uses features outside the materializer's writer profile`,
@@ -758,7 +683,10 @@ function validateDeltaCapabilities(snapshot: {
     );
   }
   if (metadata.format.provider !== 'parquet') {
-    throw new TableflowError('SCHEMA_UNSUPPORTED', `Delta format '${metadata.format.provider}' is not Parquet`);
+    throw new TableflowError(
+      'SCHEMA_UNSUPPORTED',
+      `Delta format '${metadata.format.provider}' is not Parquet`,
+    );
   }
   if (deltaBooleanProperty(metadata.configuration, 'delta.enableChangeDataFeed')) {
     throw new TableflowError(
@@ -766,8 +694,15 @@ function validateDeltaCapabilities(snapshot: {
       'Delta change data feed requires CDC files in every data commit',
     );
   }
-  const hasDeltaConstraints = Object.keys(metadata.configuration)
-    .some((key) => key.toLowerCase().startsWith('delta.constraints.'));
+  if (deltaBooleanProperty(metadata.configuration, 'delta.enableDeletionVectors')) {
+    throw new TableflowError(
+      'SCHEMA_UNSUPPORTED',
+      'Delta deletion vectors require file-level row filtering outside the materializer writer profile',
+    );
+  }
+  const hasDeltaConstraints = Object.keys(metadata.configuration).some((key) =>
+    key.toLowerCase().startsWith('delta.constraints.'),
+  );
   if (hasDeltaConstraints || schemaFeatures.hasDeltaWriterFieldMetadata) {
     throw new TableflowError(
       'SCHEMA_UNSUPPORTED',
@@ -775,7 +710,10 @@ function validateDeltaCapabilities(snapshot: {
     );
   }
   if (metadata.partitionColumns.length > 0) {
-    throw new TableflowError('SCHEMA_UNSUPPORTED', 'Delta table partition columns require partitioned file output');
+    throw new TableflowError(
+      'SCHEMA_UNSUPPORTED',
+      'Delta table partition columns require partitioned file output',
+    );
   }
 }
 
@@ -785,6 +723,8 @@ function mutableFromSnapshot(snapshot: DeltaTableSnapshot): MutableDeltaSnapshot
     metadata: snapshot.metadata,
     protocol: snapshot.protocol,
     activeFiles: new Map(snapshot.activeFiles.map((file) => [file.path, file])),
+    removedFiles: new Map(snapshot.removedFiles.map((file) => [file['path'] as string, file])),
+    transactions: new Map(snapshot.transactions.map((txn) => [txn['appId'] as string, txn])),
     sourceOffsets: new Map(snapshot.sourceOffsets),
     sourceTxnOffsets: new Map(snapshot.sourceTxnOffsets),
     hasMaterializerTransaction: snapshot.hasMaterializerTransaction,
@@ -803,7 +743,10 @@ function applyActions(
   for (const action of actions) {
     const keys = Object.keys(action);
     if (keys.length !== 1) {
-      throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta transaction log action must have one action type');
+      throw new TableflowError(
+        'KAFKA_RECORD_INVALID',
+        'Delta transaction log action must have one action type',
+      );
     }
     if (!SUPPORTED_DELTA_ACTIONS.has(keys[0]!)) {
       throw new TableflowError(
@@ -812,15 +755,28 @@ function applyActions(
       );
     }
   }
-  const materializerCommit = actions.some((action) =>
-    object(action['txn'])?.['appId'] === materializerAppId);
+  const materializerCommit = actions.some((action) => object(action['txn'])?.['appId'] === materializerAppId);
   const sourceOffsetFormatAppId = `${materializerAppId}${SOURCE_OFFSET_FORMAT_SUFFIX}`;
   for (const action of actions) {
     if (action['metaData'] !== undefined) {
       const metadata = validateMetadata(action['metaData']);
+      const previousOffsets = mutable.metadata?.configuration[SOURCE_OFFSET_METADATA_PROPERTY];
       mutable.metadata = metadata;
       const encodedOffsets = metadata.configuration[SOURCE_OFFSET_METADATA_PROPERTY];
-      if (encodedOffsets !== undefined) {
+      if (mutable.hasSourceOffsetFormatMarker) {
+        // Ordinary metadata updates retain the transaction offsets. An explicit
+        // change to the legacy checkpoint property represents a restored checkpoint.
+        if (
+          previousOffsets !== undefined &&
+          encodedOffsets !== undefined &&
+          encodedOffsets !== previousOffsets
+        ) {
+          replaceOffsetCheckpoint(mutable.sourceOffsets, encodedOffsets);
+          mutable.sourceTxnOffsets = new Map(mutable.sourceOffsets);
+          mutable.sourceOffsetsFromMetadata = true;
+          mutable.sourceOffsetsFromCommitInfo = false;
+        }
+      } else if (encodedOffsets !== undefined) {
         replaceOffsetCheckpoint(mutable.sourceOffsets, encodedOffsets);
         mutable.sourceOffsetsFromMetadata = true;
         mutable.sourceOffsetsFromCommitInfo = false;
@@ -835,16 +791,25 @@ function applyActions(
       const add = object(action['add']);
       if (!add) throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta add action must be an object');
       const partitionValues = mapObject(add['partitionValues']);
+      const tags = add['tags'] == null ? undefined : mapObject(add['tags']);
       const size = checkpointNumber(add['size']);
       const modificationTime = checkpointSignedNumber(add['modificationTime']);
-      if (!partitionValues || !Object.values(partitionValues).every((value) =>
-          value === null || typeof value === 'string') ||
-        size === undefined || modificationTime === undefined || typeof add['dataChange'] !== 'boolean') {
+      if (
+        !partitionValues ||
+        !Object.values(partitionValues).every((value) => value === null || typeof value === 'string') ||
+        size === undefined ||
+        modificationTime === undefined ||
+        typeof add['dataChange'] !== 'boolean' ||
+        (add['tags'] != null && (!tags || !Object.values(tags).every((value) => typeof value === 'string')))
+      ) {
         throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta add action has invalid fields');
       }
       const path = validateDeltaFilePath(add['path'], 'add action');
-      if (['deletionVector', 'baseRowId', 'defaultRowCommitVersion'].some((key) =>
-        add[key] !== undefined && add[key] !== null)) {
+      if (
+        ['deletionVector', 'baseRowId', 'defaultRowCommitVersion'].some(
+          (key) => add[key] !== undefined && add[key] !== null,
+        )
+      ) {
         throw new TableflowError(
           'SCHEMA_UNSUPPORTED',
           'Delta add action contains deletion vector or row tracking metadata outside the writer profile',
@@ -857,49 +822,83 @@ function applyActions(
         modificationTime,
         dataChange: add['dataChange'],
         ...(typeof add['stats'] === 'string' && { stats: add['stats'] }),
+        ...(tags && { tags: tags as Record<string, string> }),
       });
+      mutable.removedFiles.delete(path);
     }
     if (Object.hasOwn(action, 'remove')) {
       const remove = object(action['remove']);
-      if (!remove || typeof remove['dataChange'] !== 'boolean' ||
-        (remove['deletionTimestamp'] !== undefined && remove['deletionTimestamp'] !== null &&
-          checkpointSignedNumber(remove['deletionTimestamp']) === undefined)) {
+      if (
+        !remove ||
+        typeof remove['dataChange'] !== 'boolean' ||
+        (remove['deletionTimestamp'] !== undefined &&
+          remove['deletionTimestamp'] !== null &&
+          checkpointSignedNumber(remove['deletionTimestamp']) === undefined)
+      ) {
         throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta remove action has invalid fields');
       }
       const path = validateDeltaFilePath(remove['path'], 'remove action');
-      if (remove['extendedFileMetadata'] !== undefined && typeof remove['extendedFileMetadata'] !== 'boolean') {
-        throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta remove action has invalid extended file metadata');
+      if (remove['extendedFileMetadata'] != null && typeof remove['extendedFileMetadata'] !== 'boolean') {
+        throw new TableflowError(
+          'KAFKA_RECORD_INVALID',
+          'Delta remove action has invalid extended file metadata',
+        );
       }
-      if (['deletionVector', 'baseRowId', 'defaultRowCommitVersion'].some((key) =>
-        remove[key] !== undefined && remove[key] !== null)) {
+      if (
+        remove['tags'] != null &&
+        (!mapObject(remove['tags']) ||
+          !Object.values(mapObject(remove['tags'])!).every((value) => typeof value === 'string'))
+      ) {
+        throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta remove action has invalid tags');
+      }
+      if (
+        ['deletionVector', 'baseRowId', 'defaultRowCommitVersion'].some(
+          (key) => remove[key] !== undefined && remove[key] !== null,
+        )
+      ) {
         throw new TableflowError(
           'SCHEMA_UNSUPPORTED',
           'Delta remove action contains deletion vector or row tracking metadata outside the writer profile',
         );
       }
       mutable.activeFiles.delete(path);
+      mutable.removedFiles.set(path, { ...remove });
     }
     const commitInfo = Object.hasOwn(action, 'commitInfo') ? object(action['commitInfo']) : undefined;
     if (Object.hasOwn(action, 'commitInfo') && !commitInfo) {
       throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta commitInfo action must be an object');
     }
-    if (commitInfo && materializerCommit && !mutable.hasSourceOffsetFormatMarker &&
-      !mutable.sourceOffsetsFromMetadata && typeof commitInfo['userMetadata'] === 'string') {
+    if (
+      commitInfo &&
+      materializerCommit &&
+      !mutable.hasSourceOffsetFormatMarker &&
+      !mutable.sourceOffsetsFromMetadata &&
+      typeof commitInfo['userMetadata'] === 'string'
+    ) {
       mergeOffsetCheckpoint(mutable.sourceOffsets, commitInfo['userMetadata']);
       mutable.sourceOffsetsFromCommitInfo = true;
     }
     const txn = Object.hasOwn(action, 'txn') ? object(action['txn']) : undefined;
-    if (Object.hasOwn(action, 'txn') && (!txn || typeof txn['appId'] !== 'string' ||
-      !txn['appId'] || !isDeltaLong(txn['version']))) {
+    if (
+      Object.hasOwn(action, 'txn') &&
+      (!txn || typeof txn['appId'] !== 'string' || !txn['appId'] || !isDeltaLong(txn['version']))
+    ) {
       throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta transaction action has invalid fields');
     }
+    if (txn) mutable.transactions.set(txn['appId'] as string, { ...txn });
     if (txn?.['appId'] === sourceOffsetFormatAppId && transactionVersion(txn['version']) !== undefined) {
       mutable.hasSourceOffsetFormatMarker = true;
+      mutable.sourceOffsets = new Map(mutable.sourceTxnOffsets);
+      mutable.sourceOffsetsFromMetadata = false;
+      mutable.sourceOffsetsFromCommitInfo = false;
     }
     if (txn?.['appId'] === materializerAppId) {
       const version = transactionVersion(txn['version']);
       if (version === undefined) {
-        throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta Tableflow transaction has an invalid version');
+        throw new TableflowError(
+          'KAFKA_RECORD_INVALID',
+          'Delta Tableflow transaction has an invalid version',
+        );
       }
       mutable.hasMaterializerTransaction = true;
       if (mutable.materializerTxnVersion === undefined || version > mutable.materializerTxnVersion) {
@@ -907,11 +906,21 @@ function applyActions(
       }
     }
     if (action['txn'] !== undefined) {
-      if (!mutable.hasSourceOffsetFormatMarker && !mutable.sourceOffsetsFromMetadata &&
-        !mutable.sourceOffsetsFromCommitInfo) {
+      if (
+        !mutable.hasSourceOffsetFormatMarker &&
+        !mutable.sourceOffsetsFromMetadata &&
+        !mutable.sourceOffsetsFromCommitInfo
+      ) {
         mergeSourceTransaction(mutable.sourceOffsets, action['txn']);
       }
       mergeSourceTransaction(mutable.sourceTxnOffsets, action['txn']);
+      if (
+        mutable.hasSourceOffsetFormatMarker &&
+        typeof txn?.['appId'] === 'string' &&
+        txn['appId'].startsWith(SOURCE_TXN_PREFIX)
+      ) {
+        mergeSourceTransaction(mutable.sourceOffsets, action['txn']);
+      }
     }
   }
 }
@@ -919,6 +928,14 @@ function applyActions(
 function snapshotFromMutable(mutable: MutableDeltaSnapshot): DeltaTableSnapshot {
   validateDeltaCapabilities(mutable);
   const metadata = mutable.metadata!;
+  const retention = deltaDeletedFileRetention(metadata.configuration['delta.deletedFileRetentionDuration']);
+  if (retention !== undefined) {
+    const cutoff = Date.now() - retention;
+    for (const [path, file] of mutable.removedFiles) {
+      const deleted = checkpointSignedNumber(file['deletionTimestamp']);
+      if (deleted !== undefined && deleted < cutoff) mutable.removedFiles.delete(path);
+    }
+  }
   const schema = icebergSchemaFromDelta(
     metadata.schemaString,
     metadata.configuration[ICEBERG_SCHEMA_PROPERTY],
@@ -929,6 +946,8 @@ function snapshotFromMutable(mutable: MutableDeltaSnapshot): DeltaTableSnapshot 
     metadata,
     protocol: mutable.protocol!,
     activeFiles: [...mutable.activeFiles.values()],
+    removedFiles: [...mutable.removedFiles.values()],
+    transactions: [...mutable.transactions.values()],
     sourceOffsets: new Map(mutable.sourceOffsets),
     sourceTxnOffsets: new Map(mutable.sourceTxnOffsets),
     hasMaterializerTransaction: mutable.hasMaterializerTransaction,
@@ -938,15 +957,34 @@ function snapshotFromMutable(mutable: MutableDeltaSnapshot): DeltaTableSnapshot 
     }),
     sourceOffsetsFromCommitInfo: mutable.sourceOffsetsFromCommitInfo,
     sourceOffsetsFromMetadata: mutable.sourceOffsetsFromMetadata,
-    sourceOffsetsReset: mutable.hasSourceOffsetFormatMarker && mutable.hasMaterializerTransaction &&
-      mutable.sourceOffsetsFromMetadata && mutable.sourceOffsets.size === 0 && mutable.activeFiles.size === 0,
+    sourceOffsetsReset:
+      mutable.hasSourceOffsetFormatMarker &&
+      mutable.hasMaterializerTransaction &&
+      mutable.sourceOffsets.size === 0 &&
+      mutable.activeFiles.size === 0,
   };
 }
 
+function deltaDeletedFileRetention(value: string | undefined): number | undefined {
+  if (value === undefined) return 7 * 24 * 60 * 60 * 1_000;
+  const match = /^\s*interval\s+(\d+)\s+(milliseconds?|seconds?|minutes?|hours?|days?|weeks?)\s*$/iu.exec(
+    value,
+  );
+  if (!match) return undefined;
+  const units: Record<string, number> = {
+    millisecond: 1,
+    second: 1_000,
+    minute: 60_000,
+    hour: 3_600_000,
+    day: 86_400_000,
+    week: 604_800_000,
+  };
+  const duration = Number(match[1]) * units[match[2]!.toLowerCase().replace(/s$/u, '')]!;
+  return Number.isSafeInteger(duration) ? duration : undefined;
+}
+
 function actionPathToLocation(location: string, actionPath: string): string {
-  const decoded = decodeURIComponent(actionPath);
-  if (/^[a-z][a-z\d+.-]*:/iu.test(decoded) || decoded.startsWith('/')) return decoded;
-  return tablePath(location, decoded);
+  return tablePath(location, decodeURIComponent(actionPath));
 }
 
 function validateDeltaFilePath(value: unknown, label: string): string {
@@ -955,117 +993,27 @@ function validateDeltaFilePath(value: unknown, label: string): string {
   }
   try {
     const decoded = decodeURIComponent(value);
-    if (!decoded || decoded.includes('\u0000')) throw new URIError('Invalid file path');
+    if (
+      !decoded ||
+      decoded.includes('\u0000') ||
+      decoded.includes('\\') ||
+      decoded.startsWith('/') ||
+      /^[a-z][a-z\d+.-]*:/iu.test(decoded) ||
+      decoded.split('/').some((part) => !part || part === '.' || part === '..')
+    ) {
+      throw new URIError('Delta data paths must stay inside the table location');
+    }
   } catch (cause) {
     throw new TableflowError('KAFKA_RECORD_INVALID', `Delta ${label} has an invalid URI path`, { cause });
   }
   return value;
 }
 
-function checkpointNumber(value: unknown): number | undefined {
-  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return value;
-  if (typeof value === 'bigint' && value >= 0n && value <= BigInt(Number.MAX_SAFE_INTEGER)) {
-    return Number(value);
-  }
-  return undefined;
-}
-
-function checkpointSignedNumber(value: unknown): number | undefined {
-  if (typeof value === 'number' && Number.isSafeInteger(value)) return value;
-  if (typeof value === 'bigint' && value >= BigInt(Number.MIN_SAFE_INTEGER) &&
-    value <= BigInt(Number.MAX_SAFE_INTEGER)) return Number(value);
-  return undefined;
-}
-
-function checkpointActions(row: unknown): Record<string, unknown>[] {
-  const checkpointRow = object(row);
-  if (!checkpointRow) {
-    throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta checkpoint row must be an object');
-  }
-  const checkpointMetadata = object(checkpointRow['checkpointMetadata']);
-  const sidecar = object(checkpointRow['sidecar']);
-  if ((checkpointRow['checkpointMetadata'] !== undefined && checkpointRow['checkpointMetadata'] !== null &&
-      !checkpointMetadata) ||
-    (checkpointRow['sidecar'] !== undefined && checkpointRow['sidecar'] !== null && !sidecar)) {
-    throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta checkpoint has invalid V2 action fields');
-  }
-  if (checkpointMetadata || sidecar) {
-    throw new TableflowError(
-      'SCHEMA_UNSUPPORTED',
-      'Delta V2 checkpoints are not supported by this reader; recovery needs a classic V1 checkpoint or matching JSON commits',
-    );
-  }
-  const populatedActions = ['metaData', 'protocol', 'txn', 'add']
-    .filter((key) => checkpointRow[key] !== undefined && checkpointRow[key] !== null);
-  if (populatedActions.length !== 1) {
-    throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta checkpoint row must contain one action');
-  }
-  const actions: Record<string, unknown>[] = [];
-  const metadataValue = checkpointRow['metaData'];
-  if (metadataValue !== undefined && metadataValue !== null) {
-    const metadata = object(metadataValue);
-    if (!metadata) throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta checkpoint metadata must be an object');
-    const format = object(metadata['format']);
-    const options = mapObject(format?.['options']);
-    const configuration = mapObject(metadata['configuration']);
-    if (!format || !options || !configuration) {
-      throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta checkpoint metadata has invalid fields');
-    }
-    actions.push({
-      metaData: {
-        ...metadata,
-        format: {
-          ...format,
-          options,
-        },
-        configuration,
-      },
-    });
-  }
-  const protocolValue = checkpointRow['protocol'];
-  if (protocolValue !== undefined && protocolValue !== null) {
-    const protocol = object(protocolValue);
-    if (!protocol) throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta checkpoint protocol must be an object');
-    const normalized = { ...protocol };
-    if (normalized['readerFeatures'] === null) delete normalized['readerFeatures'];
-    if (normalized['writerFeatures'] === null) delete normalized['writerFeatures'];
-    actions.push({ protocol: normalized });
-  }
-  const txnValue = checkpointRow['txn'];
-  if (txnValue !== undefined && txnValue !== null) {
-    const txn = object(txnValue);
-    if (!txn) throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta checkpoint transaction must be an object');
-    actions.push({ txn });
-  }
-  const addValue = checkpointRow['add'];
-  if (addValue !== undefined && addValue !== null) {
-    const add = object(addValue);
-    if (!add) throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta checkpoint add action must be an object');
-    const size = checkpointNumber(add['size']);
-    const modificationTime = checkpointSignedNumber(add['modificationTime']);
-    const partitionValues = mapObject(add['partitionValues']);
-    if (size === undefined || modificationTime === undefined ||
-      typeof add['dataChange'] !== 'boolean' || !partitionValues) {
-      throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta checkpoint add action has invalid fields');
-    }
-    actions.push({
-      add: {
-        path: add['path'],
-        partitionValues,
-        size,
-        modificationTime,
-        dataChange: add['dataChange'],
-        ...(typeof add['stats'] === 'string' && { stats: add['stats'] }),
-      },
-    });
-  }
-  return actions;
-}
-
 export class DeltaTableWriter {
   readonly #location: string;
-  readonly #fileIO: WritableFileIO;
+  readonly #fileIO: DeltaFileIO;
   readonly #appId: string;
+  readonly #onCheckpointError: ((error: unknown) => void) | undefined;
   readonly #sourceTopic: string;
   #sourceClusterId: string | undefined;
   readonly #allowUncheckpointedExistingTable: boolean;
@@ -1088,11 +1036,21 @@ export class DeltaTableWriter {
       throw new TableflowError('INVALID_CONFIG', 'Delta source topic must be non-empty');
     }
     if (!options.fileIO.listFiles) {
-      throw new TableflowError('INVALID_CONFIG', 'Delta materialization needs a WritableFileIO adapter with listFiles');
+      throw new TableflowError(
+        'INVALID_CONFIG',
+        'Delta materialization needs a WritableFileIO adapter with listFiles',
+      );
+    }
+    if (typeof options.fileIO.writeIfAbsent !== 'function') {
+      throw new TableflowError(
+        'INVALID_CONFIG',
+        'Delta materialization needs a FileIO adapter with atomic writeIfAbsent support',
+      );
     }
     this.#location = options.location.replace(/\/+$/u, '');
     this.#fileIO = options.fileIO;
     this.#appId = options.appId;
+    this.#onCheckpointError = options.onCheckpointError;
     this.#sourceTopic = sourceTopic;
     if (options.sourceClusterId !== undefined) this.setSourceClusterId(options.sourceClusterId);
     this.#allowUncheckpointedExistingTable = options.allowUncheckpointedExistingTable ?? false;
@@ -1123,10 +1081,9 @@ export class DeltaTableWriter {
     if (this.#sourceMarkerLoaded) return this.#sourceMarker;
     const path = tablePath(this.#location, SOURCE_MARKER_FILE);
     try {
-      const parsed = parseLosslessJson(decodeUtf8(
-        await this.#fileIO.read(path, signal),
-        'Delta source marker',
-      ));
+      const parsed = parseLosslessJson(
+        decodeUtf8(await this.#fileIO.read(path, signal), 'Delta source marker'),
+      );
       const marker = object(parsed);
       const version = marker?.['version'];
       const topic = marker?.['topic'];
@@ -1157,7 +1114,16 @@ export class DeltaTableWriter {
     const marker: DeltaSourceMarker = { version: 1, topic: this.#sourceTopic };
     const path = tablePath(this.#location, SOURCE_MARKER_FILE);
     try {
-      await this.#fileIO.write(path, new TextEncoder().encode(JSON.stringify(marker)), signal);
+      const created = await this.#fileIO.writeIfAbsent(
+        path,
+        new TextEncoder().encode(JSON.stringify(marker)),
+        signal,
+      );
+      if (!created) {
+        this.#sourceMarkerLoaded = false;
+        if (await this.#loadSourceMarker(signal)) return;
+        throw logError('Delta source marker already exists but could not be read');
+      }
       this.#sourceMarker = marker;
       this.#sourceMarkerLoaded = true;
     } catch (cause) {
@@ -1171,17 +1137,24 @@ export class DeltaTableWriter {
     if (this.#sourceClusterMarkerLoaded) return this.#sourceClusterMarker;
     const path = tablePath(this.#location, SOURCE_CLUSTER_MARKER_FILE);
     try {
-      const parsed = parseLosslessJson(decodeUtf8(
-        await this.#fileIO.read(path, signal),
-        'Delta source cluster marker',
-      ));
+      const parsed = parseLosslessJson(
+        decodeUtf8(await this.#fileIO.read(path, signal), 'Delta source cluster marker'),
+      );
       const marker = object(parsed);
       const version = marker?.['version'];
       const topic = marker?.['topic'];
       const clusterId = marker?.['clusterId'];
-      if (version !== 1 || typeof topic !== 'string' || !topic ||
-        typeof clusterId !== 'string' || !clusterId.trim()) {
-        throw new TableflowError('SCHEMA_UNSUPPORTED', 'Delta source cluster marker has an unsupported format');
+      if (
+        version !== 1 ||
+        typeof topic !== 'string' ||
+        !topic ||
+        typeof clusterId !== 'string' ||
+        !clusterId.trim()
+      ) {
+        throw new TableflowError(
+          'SCHEMA_UNSUPPORTED',
+          'Delta source cluster marker has an unsupported format',
+        );
       }
       if (topic !== this.#sourceTopic) {
         throw new TableflowError(
@@ -1219,7 +1192,16 @@ export class DeltaTableWriter {
     };
     const path = tablePath(this.#location, SOURCE_CLUSTER_MARKER_FILE);
     try {
-      await this.#fileIO.write(path, new TextEncoder().encode(JSON.stringify(marker)), signal);
+      const created = await this.#fileIO.writeIfAbsent(
+        path,
+        new TextEncoder().encode(JSON.stringify(marker)),
+        signal,
+      );
+      if (!created) {
+        this.#sourceClusterMarkerLoaded = false;
+        if (await this.#loadSourceClusterMarker(signal)) return;
+        throw logError('Delta source cluster marker already exists but could not be read');
+      }
       this.#sourceClusterMarker = marker;
       this.#sourceClusterMarkerLoaded = true;
     } catch (cause) {
@@ -1229,15 +1211,15 @@ export class DeltaTableWriter {
     }
   }
 
-  async #applySourceMarker(
-    snapshot: DeltaTableSnapshot,
-    signal?: AbortSignal,
-  ): Promise<DeltaTableSnapshot> {
+  async #applySourceMarker(snapshot: DeltaTableSnapshot, signal?: AbortSignal): Promise<DeltaTableSnapshot> {
     const marker = await this.#loadSourceMarker(signal);
     const clusterMarker = await this.#loadSourceClusterMarker(signal);
     const recordedClusterId = snapshot.metadata.configuration[SOURCE_CLUSTER_ID_PROPERTY];
-    if (recordedClusterId !== undefined && this.#sourceClusterId !== undefined &&
-      recordedClusterId !== this.#sourceClusterId) {
+    if (
+      recordedClusterId !== undefined &&
+      this.#sourceClusterId !== undefined &&
+      recordedClusterId !== this.#sourceClusterId
+    ) {
       throw new TableflowError(
         'MATERIALIZATION_FAILED',
         `Delta table is marked for Kafka cluster '${recordedClusterId}', not configured cluster '${this.#sourceClusterId}'`,
@@ -1251,12 +1233,13 @@ export class DeltaTableWriter {
         );
       }
     }
-    const hasSourceCheckpoint = snapshot.hasMaterializerTransaction ||
-      snapshot.hasSourceOffsetFormatMarker || snapshot.sourceOffsets.size > 0 ||
+    const hasSourceCheckpoint =
+      snapshot.hasMaterializerTransaction ||
+      snapshot.hasSourceOffsetFormatMarker ||
+      snapshot.sourceOffsets.size > 0 ||
       snapshot.sourceTxnOffsets.size > 0;
     if (clusterMarker || marker || hasSourceCheckpoint || recordedClusterId !== undefined) {
-      if (clusterMarker && recordedClusterId !== undefined &&
-        clusterMarker.clusterId !== recordedClusterId) {
+      if (clusterMarker && recordedClusterId !== undefined && clusterMarker.clusterId !== recordedClusterId) {
         throw new TableflowError(
           'MATERIALIZATION_FAILED',
           `Delta source marker cluster '${clusterMarker.clusterId}' does not match table metadata cluster '${recordedClusterId}'`,
@@ -1287,6 +1270,10 @@ export class DeltaTableWriter {
       this.#sourceOffsetsReset = snapshot.sourceOffsetsReset;
       return snapshot;
     }
+    if (this.#allowUncheckpointedExistingTable) {
+      this.#sourceOffsetsReset = snapshot.sourceOffsetsReset;
+      return snapshot;
+    }
     if (snapshot.activeFiles.length > 0) {
       throw new TableflowError(
         'MATERIALIZATION_FAILED',
@@ -1302,11 +1289,11 @@ export class DeltaTableWriter {
     signal?: AbortSignal,
     loadedSnapshot?: DeltaTableSnapshot,
   ): Promise<DeltaTableSnapshot> {
-    let snapshot = loadedSnapshot ?? await this.#loadSnapshot(signal);
+    let snapshot = loadedSnapshot ?? (await this.#loadSnapshot(signal));
     if (!snapshot) {
       const metadata = this.#metadataForSchema(schema);
       try {
-        await this.#fileIO.write(
+        await this.#fileIO.writeIfAbsent(
           tablePath(this.#location, `_delta_log/${commitName(0n)}`),
           stringifyActions([
             { commitInfo: this.#commitInfo('CREATE TABLE') },
@@ -1326,7 +1313,7 @@ export class DeltaTableWriter {
       }
     }
 
-  validateDeltaCapabilities(snapshot);
+    validateDeltaCapabilities(snapshot);
     const stored = snapshot.metadata.configuration[ICEBERG_SCHEMA_PROPERTY];
     const current = icebergSchemaFromDelta(snapshot.metadata.schemaString, stored);
     const merged = unionIcebergSchemasByName(current, schema);
@@ -1358,9 +1345,7 @@ export class DeltaTableWriter {
           const protocol = protocolForSchema(latest.protocol, latestSchema);
           return {
             actions: [
-              ...(JSON.stringify(protocol) !== JSON.stringify(latest.protocol)
-                ? [{ protocol }]
-                : []),
+              ...(JSON.stringify(protocol) !== JSON.stringify(latest.protocol) ? [{ protocol }] : []),
               { metaData: metadata },
             ],
             stagedPaths: [],
@@ -1383,9 +1368,7 @@ export class DeltaTableWriter {
     return this.#commitWithRetry(
       checkpoint,
       async (snapshot) => {
-        const staged = rows.length > 0
-          ? await this.#writeDataFile(rows, snapshot.schema, signal)
-          : undefined;
+        const staged = rows.length > 0 ? await this.#writeDataFile(rows, snapshot.schema, signal) : undefined;
         return {
           actions: staged ? [{ add: staged.add }] : [],
           stagedPaths: staged ? [staged.fullPath] : [],
@@ -1408,50 +1391,85 @@ export class DeltaTableWriter {
     return this.#commitWithRetry(
       checkpoint,
       async (snapshot) => {
-        if (deltaBooleanProperty(snapshot.metadata.configuration, 'delta.appendOnly')) {
-          throw new TableflowError('SCHEMA_UNSUPPORTED', 'Delta append-only tables do not accept UPSERT writes');
+        if (
+          deltaBooleanProperty(snapshot.metadata.configuration, 'delta.appendOnly') ||
+          snapshot.protocol.writerFeatures?.includes('appendOnly')
+        ) {
+          throw new TableflowError(
+            'SCHEMA_UNSUPPORTED',
+            'Delta append-only tables do not accept UPSERT writes',
+          );
         }
         const targetIdentities = new Set<string>();
         const targets: DeltaMergeTarget[] = [];
-        for (const row of [...tombstones, ...rows]) {
+        for (const row of tombstones.concat(rows)) {
           const identity = this.#mergeIdentity(row, mergeColumns);
           if (targetIdentities.has(identity)) continue;
           targetIdentities.add(identity);
+          const key = row[mergeColumns[0]] as string;
           targets.push({
             partition: row[mergeColumns[1]] as number,
+            key,
+            bucket: mergeBucket(key),
           });
         }
-        const touchedFiles = snapshot.activeFiles.filter((file) =>
-          targets.length > 0 && !statsProveNoMergeMatch(file, targets, mergeColumns[1]));
-        const touchedRows = await this.#readCurrentRows(snapshot, touchedFiles, signal);
-        const mergedRows = [
-          ...touchedRows.filter((row) => {
-            const identity = this.#existingMergeIdentity(row, mergeColumns);
-            return identity === undefined || !targetIdentities.has(identity);
-          }),
-          ...rows,
-        ];
-        const staged = mergedRows.length > 0
-          ? await this.#writeDataFile(mergedRows, snapshot.schema, signal, mergeColumns)
-          : undefined;
-        const now = Date.now();
-        const removeActions = touchedFiles.map((file) => ({
-          remove: {
-            path: file.path,
-            deletionTimestamp: now,
-            dataChange: true,
-            extendedFileMetadata: true,
-            partitionValues: file.partitionValues,
-            size: file.size,
-          },
-        }));
-        return {
-          actions: [
-            ...removeActions,
-            ...(staged ? [{ add: staged.add }] : []),
-          ],
-          stagedPaths: staged ? [staged.fullPath] : [],
+        const touchedFiles = snapshot.activeFiles.filter(
+          (file) => !statsProveNoMergeMatch(file, targets, mergeColumns[1], mergeColumns[0]),
+        );
+        const actions: Record<string, unknown>[] = [];
+        const stagedPaths: string[] = [];
+        const stage = async (
+          input: AsyncIterable<Record<string, unknown>> | Iterable<Record<string, unknown>>,
+        ) => {
+          const buffers = new Map<number, Record<string, unknown>[]>();
+          const flush = async (bucket: number, buffer: Record<string, unknown>[]) => {
+            if (!buffer.length) return;
+            const file = await this.#writeDataFile(buffer, snapshot.schema, signal, mergeColumns, bucket);
+            stagedPaths.push(file.fullPath);
+            actions.push({ add: file.add });
+          };
+          for await (const row of input) {
+            const key = row[mergeColumns[0]];
+            if (key !== null && key !== undefined && typeof key !== 'string') {
+              throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta UPSERT row has an invalid Kafka key');
+            }
+            const bucket = mergeBucket(typeof key === 'string' ? key : null);
+            let buffer = buffers.get(bucket);
+            if (!buffer) buffers.set(bucket, (buffer = []));
+            buffer.push(row);
+            if (buffer.length >= MERGE_FILE_ROWS) {
+              await flush(bucket, buffer);
+              buffers.set(bucket, []);
+            }
+          }
+          for (const [bucket, buffer] of buffers) await flush(bucket, buffer);
         };
+        try {
+          async function* retainedRows(this: DeltaTableWriter) {
+            for (const file of touchedFiles) {
+              for await (const row of this.#readCurrentRows(snapshot, file, signal)) {
+                const identity = this.#existingMergeIdentity(row, mergeColumns);
+                if (identity === undefined || !targetIdentities.has(identity)) yield row;
+              }
+              actions.push({
+                remove: {
+                  path: file.path,
+                  deletionTimestamp: Date.now(),
+                  dataChange: true,
+                  extendedFileMetadata: true,
+                  partitionValues: file.partitionValues,
+                  size: file.size,
+                },
+              });
+            }
+            yield* rows;
+          }
+          await stage(retainedRows.call(this));
+          return { actions, stagedPaths };
+        } catch (cause) {
+          for (const path of stagedPaths) await this.#fileIO.delete(path).catch(() => {});
+          throw cause;
+        }
       },
       'MERGE',
       signal,
@@ -1467,11 +1485,12 @@ export class DeltaTableWriter {
     loadedSnapshot?: DeltaTableSnapshot,
   ): Promise<DeltaTableSnapshot> {
     let nextSnapshot = loadedSnapshot;
+    let startingSnapshot = loadedSnapshot;
     for (let attempt = 0; attempt < MAX_COMMIT_ATTEMPTS; attempt += 1) {
       signal?.throwIfAborted();
-      const snapshot = nextSnapshot ?? await this.#loadSnapshot(signal);
-      nextSnapshot = undefined;
+      const snapshot = nextSnapshot ?? (await this.#loadSnapshot(signal));
       if (!snapshot) throw logError('Delta table disappeared before a commit');
+      startingSnapshot ??= snapshot;
       if (checkpoint && checkpointCovers(snapshot.sourceOffsets, checkpoint)) return snapshot;
       validateDeltaCapabilities(snapshot);
       const version = snapshot.version + 1n;
@@ -1482,43 +1501,59 @@ export class DeltaTableWriter {
       const sourceActions = committedCheckpoint
         ? sourceTransactionActions(snapshot.sourceTxnOffsets, committedCheckpoint)
         : [];
-      const sourceOffsetFormatAction = committedCheckpoint && !snapshot.hasSourceOffsetFormatMarker
-        ? [{
-            txn: {
-              appId: `${this.#appId}${SOURCE_OFFSET_FORMAT_SUFFIX}`,
-              version: 1,
-              lastUpdated: Date.now(),
-            },
-          }]
-        : [];
-      const sourceMetadata = committedCheckpoint
-        ? {
-            metaData: {
-              ...snapshot.metadata,
-              configuration: {
-                ...snapshot.metadata.configuration,
-                [SOURCE_OFFSET_METADATA_PROPERTY]: encodeOffsetCheckpoint(committedCheckpoint),
-                ...(this.#sourceClusterId && {
-                  [SOURCE_CLUSTER_ID_PROPERTY]: this.#sourceClusterId,
-                }),
+      const sourceOffsetFormatAction =
+        committedCheckpoint && !snapshot.hasSourceOffsetFormatMarker
+          ? [
+              {
+                txn: {
+                  appId: `${this.#appId}${SOURCE_OFFSET_FORMAT_SUFFIX}`,
+                  version: 1,
+                  lastUpdated: Date.now(),
+                },
               },
-            },
-          }
-        : undefined;
+            ]
+          : [];
       const actions: Record<string, unknown>[] = [
         { commitInfo: this.#commitInfo(operation, committedCheckpoint) },
         ...built.actions,
-        ...(sourceMetadata ? [sourceMetadata] : []),
         ...(committedCheckpoint ? [{ txn: { appId: this.#appId, version, lastUpdated: Date.now() } }] : []),
         ...sourceOffsetFormatAction,
         ...sourceActions,
       ];
       try {
-        await this.#fileIO.write(
+        const created = await this.#fileIO.writeIfAbsent(
           tablePath(this.#location, `_delta_log/${commitName(version)}`),
           stringifyActions(actions),
           signal,
         );
+        if (!created) {
+          const latest = await this.#loadSnapshot(signal);
+          if (!latest || latest.version < version) {
+            throw logError(`Delta commit version ${version} already exists but is not yet visible`);
+          }
+          await this.#cleanStagedFilesAfterConflict(built.stagedPaths, version, latest.activeFiles, signal);
+          if (checkpoint && checkpointCovers(latest.sourceOffsets, checkpoint)) return latest;
+          if (sourceCheckpointMovedBackwards(snapshot, latest)) {
+            throw logError(
+              'Delta source checkpoint moved backwards while committing; reload the restored checkpoint',
+              undefined,
+              true,
+            );
+          }
+          if (
+            checkpoint &&
+            startingSnapshot &&
+            hasPartialBatchOverlap(startingSnapshot, latest, checkpoint)
+          ) {
+            throw logError(
+              'A concurrent Delta commit advanced part of this Kafka batch; reload the active checkpoint before retrying it',
+              undefined,
+              true,
+            );
+          }
+          nextSnapshot = latest;
+          continue;
+        }
         const mutable = mutableFromSnapshot(snapshot);
         applyActions(mutable, actions, this.#appId);
         mutable.version = version;
@@ -1533,71 +1568,118 @@ export class DeltaTableWriter {
         }
         const committed = await this.#applySourceMarker(snapshotFromMutable(mutable), signal);
         this.#snapshotCache = committed;
+        try {
+          await this.#writeCheckpointIfDue(committed, signal);
+        } catch (cause) {
+          const error = new DeltaCheckpointError(version, cause);
+          this.#onCheckpointError?.(error);
+        }
         return committed;
       } catch (cause) {
-        const latest = await this.#loadSnapshot(signal);
+        if (cause instanceof DeltaCheckpointError) throw cause;
+        let latest: DeltaTableSnapshot | undefined;
+        try {
+          latest = await this.#loadSnapshot(signal);
+        } catch {
+          throw logError(
+            `Delta ${operation.toLowerCase()} commit failed; its outcome could not be confirmed`,
+            cause,
+          );
+        }
         if (latest && checkpoint && checkpointCovers(latest.sourceOffsets, checkpoint)) {
-          await this.#cleanOrphanFiles(built.stagedPaths, latest.activeFiles);
           return latest;
         }
         if (latest && latest.version >= version) {
-          await this.#cleanOrphanFiles(built.stagedPaths, latest.activeFiles);
           if (sourceCheckpointMovedBackwards(snapshot, latest)) {
             throw logError(
-              'Delta source checkpoint moved backwards while committing; restart the materializer to resume from the restored checkpoint',
+              'Delta source checkpoint moved backwards while committing; reload the restored checkpoint',
               cause,
+              true,
+            );
+          }
+          if (
+            checkpoint &&
+            startingSnapshot &&
+            hasPartialBatchOverlap(startingSnapshot, latest, checkpoint)
+          ) {
+            throw logError(
+              'A concurrent Delta commit advanced part of this Kafka batch; reload the active checkpoint before retrying it',
+              cause,
+              true,
             );
           }
           nextSnapshot = latest;
           continue;
         }
-        await this.#cleanOrphanFiles(built.stagedPaths, latest?.activeFiles ?? []);
         throw logError(`Delta ${operation.toLowerCase()} commit failed`, cause);
       }
     }
-    throw logError('Delta transaction log changed repeatedly while committing; the Kafka batch is ready for retry');
+    throw logError(
+      'Delta transaction log changed repeatedly while committing; the Kafka batch is ready for retry',
+      undefined,
+      true,
+    );
   }
 
-  async #loadSnapshot(signal?: AbortSignal): Promise<DeltaTableSnapshot | undefined> {
+  async #loadSnapshot(signal?: AbortSignal, targetVersion?: bigint): Promise<DeltaTableSnapshot | undefined> {
     const sourceMarker = await this.#loadSourceMarker(signal);
     await this.#loadSourceClusterMarker(signal);
+    const cache = targetVersion === undefined ? this.#snapshotCache : undefined;
+    if (cache?.hasSourceOffsetFormatMarker) {
+      const incremental = await this.#loadCachedSnapshot(cache, signal);
+      if (incremental) return incremental;
+    }
     const directory = tablePath(this.#location, '_delta_log');
     const listed: { version: bigint; path: string }[] = [];
-    const checkpoints = new Map<bigint, {
-      single?: string;
-      multipart: Map<number, Map<number, string>>;
-    }>();
+    const checkpoints = new Map<
+      bigint,
+      {
+        single?: string;
+        multipart: Map<number, Map<number, string>>;
+      }
+    >();
     let lastCheckpointVersion: bigint | undefined;
+    let invalidCheckpointHint: unknown;
     let latestUuidCheckpointVersion: bigint | undefined;
     try {
       for await (const file of this.#fileIO.listFiles!(directory, signal)) {
         const relative = file.path.startsWith(`${directory}/`)
           ? file.path.slice(directory.length + 1)
-          : file.path.split('/').at(-1) ?? file.path;
+          : (file.path.split('/').at(-1) ?? file.path);
         if (relative === '_last_checkpoint') {
-          let lastCheckpoint: unknown;
+          if (targetVersion !== undefined) continue;
+          let hintBytes: Uint8Array;
           try {
-            lastCheckpoint = parseLosslessJson(
-              decodeUtf8(await this.#fileIO.read(file.path, signal), 'Delta _last_checkpoint'),
-            );
+            hintBytes = await this.#fileIO.read(file.path, signal);
           } catch (cause) {
-            if (isMissingFileError(cause)) {
-              continue;
-            }
-            throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta _last_checkpoint is invalid JSON', { cause });
+            if (isMissingFileError(cause)) continue;
+            throw cause;
           }
-          lastCheckpointVersion = transactionVersion(object(lastCheckpoint)?.['version']);
-          if (lastCheckpointVersion === undefined) {
-            throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta _last_checkpoint has an invalid version');
+          try {
+            const hint = parseLosslessJson(decodeUtf8(hintBytes, 'Delta _last_checkpoint'));
+            lastCheckpointVersion = transactionVersion(object(hint)?.['version']);
+            if (lastCheckpointVersion === undefined) throw new Error('Invalid checkpoint version');
+          } catch (cause) {
+            invalidCheckpointHint = new TableflowError(
+              'KAFKA_RECORD_INVALID',
+              'Invalid Delta checkpoint hint',
+              {
+                cause,
+              },
+            );
+            // The hint is optional; discover checkpoints from the log listing.
           }
           continue;
         }
         if (relative.includes('/')) continue;
         const match = /^(\d{20})\.json$/u.exec(relative);
-        if (match) listed.push({ version: BigInt(match[1]!), path: file.path });
+        if (match && (targetVersion === undefined || BigInt(match[1]!) <= targetVersion)) {
+          listed.push({ version: BigInt(match[1]!), path: file.path });
+        }
         const uuidCheckpoint = /^(\d{20})\.checkpoint\.[0-9a-f-]{36}\.(?:json|parquet)$/iu.exec(relative);
         if (uuidCheckpoint) {
           const version = BigInt(uuidCheckpoint[1]!);
+          if (targetVersion !== undefined && version > targetVersion) continue;
           if (latestUuidCheckpointVersion === undefined || version > latestUuidCheckpointVersion) {
             latestUuidCheckpointVersion = version;
           }
@@ -1608,14 +1690,20 @@ export class DeltaTableWriter {
         const versionText = single?.[1] ?? multipart?.[1];
         if (!versionText) continue;
         const version = BigInt(versionText);
+        if (targetVersion !== undefined && version > targetVersion) continue;
         const checkpoint = checkpoints.get(version) ?? { multipart: new Map<number, Map<number, string>>() };
         if (single) {
           checkpoint.single = file.path;
         } else if (multipart) {
           const part = Number(multipart[2]);
           const total = Number(multipart[3]);
-          if (Number.isSafeInteger(part) && Number.isSafeInteger(total) &&
-            part >= 1 && total > 1 && part <= total) {
+          if (
+            Number.isSafeInteger(part) &&
+            Number.isSafeInteger(total) &&
+            part >= 1 &&
+            total > 1 &&
+            part <= total
+          ) {
             const parts = checkpoint.multipart.get(total) ?? new Map<number, string>();
             parts.set(part, file.path);
             checkpoint.multipart.set(total, parts);
@@ -1630,8 +1718,7 @@ export class DeltaTableWriter {
       }
       throw logError('Could not list the Delta transaction log', cause);
     }
-    listed.sort((left, right) => left.version < right.version ? -1 : left.version > right.version ? 1 : 0);
-    const cache = this.#snapshotCache;
+    listed.sort((left, right) => (left.version < right.version ? -1 : left.version > right.version ? 1 : 0));
     const checkpointCandidates: { version: bigint; paths: string[] }[] = [];
     for (const [version, checkpoint] of checkpoints) {
       if (checkpoint.single) {
@@ -1661,9 +1748,11 @@ export class DeltaTableWriter {
       checkpointCandidates.at(-1)?.version,
       lastCheckpointVersion,
       latestUuidCheckpointVersion,
-    ].reduce<bigint | undefined>((highest, version) =>
-      version !== undefined && (highest === undefined || version > highest) ? version : highest,
-    undefined);
+    ].reduce<bigint | undefined>(
+      (highest, version) =>
+        version !== undefined && (highest === undefined || version > highest) ? version : highest,
+      undefined,
+    );
     if (cache && (highestVisibleVersion === undefined || highestVisibleVersion < cache.version)) {
       throw new TableflowError(
         'SCHEMA_UNSUPPORTED',
@@ -1684,8 +1773,10 @@ export class DeltaTableWriter {
         break;
       } catch (cause) {
         if (signal?.aborted) throw cause;
-        if (highestUnreadableCheckpointVersion === undefined ||
-          latestCheckpoint.version > highestUnreadableCheckpointVersion) {
+        if (
+          highestUnreadableCheckpointVersion === undefined ||
+          latestCheckpoint.version > highestUnreadableCheckpointVersion
+        ) {
           highestUnreadableCheckpointVersion = latestCheckpoint.version;
         }
         const index = completeCheckpoints.indexOf(latestCheckpoint);
@@ -1698,10 +1789,20 @@ export class DeltaTableWriter {
       mutable = mutableFromSnapshot(cache);
     } else if (latestCheckpoint) {
       mutable = mutableFromSnapshot(checkpointSnapshot!);
+      await this.#checkRestoresBeforeCheckpoint(mutable, signal);
     } else {
       if (listed.length === 0) {
-        if (checkpoints.size > 0 || lastCheckpointVersion !== undefined ||
-          latestUuidCheckpointVersion !== undefined) {
+        if (invalidCheckpointHint !== undefined && checkpoints.size === 0) {
+          throw logError(
+            'Delta checkpoint hint is invalid and no log history is available',
+            invalidCheckpointHint,
+          );
+        }
+        if (
+          checkpoints.size > 0 ||
+          lastCheckpointVersion !== undefined ||
+          latestUuidCheckpointVersion !== undefined
+        ) {
           throw new TableflowError(
             'SCHEMA_UNSUPPORTED',
             'Delta checkpoint metadata exists without a complete readable checkpoint or commit history',
@@ -1724,6 +1825,8 @@ export class DeltaTableWriter {
             metadata: undefined,
             protocol: undefined,
             activeFiles: new Map(),
+            removedFiles: new Map(),
+            transactions: new Map(),
             sourceOffsets: new Map(),
             sourceTxnOffsets: new Map(),
             hasMaterializerTransaction: false,
@@ -1737,13 +1840,15 @@ export class DeltaTableWriter {
     for (const item of listed) {
       if (item.version < expectedVersion) continue;
       if (item.version !== expectedVersion) {
-        throw new TableflowError('SCHEMA_UNSUPPORTED', 'Delta transaction log has a missing commit JSON file');
+        throw new TableflowError(
+          'SCHEMA_UNSUPPORTED',
+          'Delta transaction log has a missing commit JSON file',
+        );
       }
-      const actions = parseCommit(decodeUtf8(
-        await this.#fileIO.read(item.path, signal),
-        'Delta transaction log',
-      ));
-      applyActions(mutable, actions, this.#appId);
+      const actions = parseCommit(
+        decodeUtf8(await this.#fileIO.read(item.path, signal), 'Delta transaction log'),
+      );
+      await this.#applyLogActions(mutable, actions, item.version, signal);
       mutable.version = item.version;
       expectedVersion += 1n;
     }
@@ -1759,49 +1864,53 @@ export class DeltaTableWriter {
         `Delta V2 checkpoint at version ${latestUuidCheckpointVersion} is newer than the readable history at version ${mutable.version}`,
       );
     }
-    if (highestUnreadableCheckpointVersion !== undefined &&
-      mutable.version < highestUnreadableCheckpointVersion) {
+    if (
+      highestUnreadableCheckpointVersion !== undefined &&
+      mutable.version < highestUnreadableCheckpointVersion
+    ) {
       throw new TableflowError(
         'SCHEMA_UNSUPPORTED',
         `Delta checkpoint at version ${highestUnreadableCheckpointVersion} could not be read, and the available history ends at version ${mutable.version}`,
       );
     }
     const tableflowSchema = mutable.metadata?.configuration[ICEBERG_SCHEMA_PROPERTY] !== undefined;
-    const needsSourceCheckpoint = mutable.hasMaterializerTransaction ||
-      mutable.hasSourceOffsetFormatMarker || tableflowSchema;
-    const legacyCommitIsCurrent = mutable.materializerTxnVersion !== undefined &&
-      mutable.materializerTxnVersion === mutable.version;
-    if (needsSourceCheckpoint && !mutable.sourceOffsetsFromMetadata &&
-      (!mutable.sourceOffsetsFromCommitInfo || mutable.hasSourceOffsetFormatMarker ||
-        !legacyCommitIsCurrent)) {
-      const checkpointTxnVersion = legacyCommitIsCurrent
-        ? mutable.materializerTxnVersion
-        : undefined;
-      const retainedCommit = checkpointTxnVersion === undefined
-        ? undefined
-        : listed.find((item) => item.version === checkpointTxnVersion);
+    const needsSourceCheckpoint =
+      mutable.hasMaterializerTransaction || mutable.hasSourceOffsetFormatMarker || tableflowSchema;
+    const legacyCommitIsCurrent =
+      mutable.materializerTxnVersion !== undefined && mutable.materializerTxnVersion === mutable.version;
+    if (
+      needsSourceCheckpoint &&
+      !mutable.hasSourceOffsetFormatMarker &&
+      !mutable.sourceOffsetsFromMetadata &&
+      (!mutable.sourceOffsetsFromCommitInfo || !legacyCommitIsCurrent)
+    ) {
+      const checkpointTxnVersion = legacyCommitIsCurrent ? mutable.materializerTxnVersion : undefined;
+      const retainedCommit =
+        checkpointTxnVersion === undefined
+          ? undefined
+          : listed.find((item) => item.version === checkpointTxnVersion);
       if (retainedCommit) {
-        const actions = parseCommit(decodeUtf8(
-          await this.#fileIO.read(retainedCommit.path, signal),
-          'Delta transaction log',
-        ));
+        const actions = parseCommit(
+          decodeUtf8(await this.#fileIO.read(retainedCommit.path, signal), 'Delta transaction log'),
+        );
         const transactionIsCurrent = actions.some((action) => {
           const txn = object(action['txn']);
-          return txn?.['appId'] === this.#appId &&
-            transactionVersion(txn['version']) === checkpointTxnVersion;
+          return (
+            txn?.['appId'] === this.#appId && transactionVersion(txn['version']) === checkpointTxnVersion
+          );
         });
         const commitInfo = actions
           .map((action) => object(action['commitInfo']))
           .find((action) => action !== undefined);
-        if (!mutable.hasSourceOffsetFormatMarker && transactionIsCurrent &&
-          typeof commitInfo?.['userMetadata'] === 'string') {
+        if (transactionIsCurrent && typeof commitInfo?.['userMetadata'] === 'string') {
           mergeOffsetCheckpoint(mutable.sourceOffsets, commitInfo['userMetadata']);
           mutable.sourceOffsetsFromCommitInfo = true;
         }
       }
-      if (!mutable.sourceOffsetsFromMetadata &&
-        (!mutable.sourceOffsetsFromCommitInfo || mutable.hasSourceOffsetFormatMarker ||
-          !legacyCommitIsCurrent)) {
+      if (
+        !mutable.sourceOffsetsFromMetadata &&
+        (!mutable.sourceOffsetsFromCommitInfo || !legacyCommitIsCurrent)
+      ) {
         throw new TableflowError(
           'SCHEMA_UNSUPPORTED',
           `Delta checkpoint at version ${mutable.version} has no complete Kafka offset checkpoint; retain its matching commit JSON or restore the source offsets before restarting`,
@@ -1814,9 +1923,161 @@ export class DeltaTableWriter {
         `Delta checkpoint at version ${mutable.version} has no Kafka offsets for a nonempty table`,
       );
     }
+    if (targetVersion !== undefined) {
+      if (mutable.version !== targetVersion) {
+        throw logError(
+          `Delta restore target version ${targetVersion} is unavailable; restore its log history`,
+        );
+      }
+      return snapshotFromMutable(mutable);
+    }
     const snapshot = await this.#applySourceMarker(snapshotFromMutable(mutable), signal);
     this.#snapshotCache = snapshot;
     return snapshot;
+  }
+
+  async #loadCachedSnapshot(
+    cache: DeltaTableSnapshot,
+    signal?: AbortSignal,
+  ): Promise<DeltaTableSnapshot | undefined> {
+    let mutable: MutableDeltaSnapshot | undefined;
+    let version = cache.version;
+    const logPath = (version: bigint) => tablePath(this.#location, `_delta_log/${commitName(version)}`);
+    for (;;) {
+      const nextVersion = version + 1n;
+      let bytes: Uint8Array;
+      try {
+        bytes = await this.#fileIO.read(logPath(nextVersion), signal);
+      } catch (cause) {
+        if (!isMissingFileError(cause)) throw cause;
+        break;
+      }
+      mutable ??= mutableFromSnapshot(cache);
+      await this.#applyLogActions(
+        mutable,
+        parseCommit(decodeUtf8(bytes, 'Delta transaction log')),
+        nextVersion,
+        signal,
+      );
+      mutable.version = nextVersion;
+      version = nextVersion;
+    }
+
+    // A cleaned log can have a newer checkpoint beyond a missing commit.
+    // Fall back to discovery when the cached version is no longer visible.
+    if (!mutable) {
+      try {
+        if (this.#fileIO.getFileVersion) {
+          if (!(await this.#fileIO.getFileVersion(logPath(cache.version), signal))) return undefined;
+        } else {
+          await this.#fileIO.read(logPath(cache.version), signal);
+        }
+      } catch (cause) {
+        if (isMissingFileError(cause)) return undefined;
+        throw cause;
+      }
+    }
+    try {
+      const hint = parseLosslessJson(
+        decodeUtf8(
+          await this.#fileIO.read(tablePath(this.#location, '_delta_log/_last_checkpoint'), signal),
+          'Delta _last_checkpoint',
+        ),
+      );
+      const hintVersion = transactionVersion(object(hint)?.['version']);
+      if (hintVersion === undefined || hintVersion > version) return undefined;
+    } catch (cause) {
+      signal?.throwIfAborted();
+      if (!isMissingFileError(cause)) return undefined;
+    }
+    if (!mutable) return this.#applySourceMarker(cache, signal);
+    if (
+      mutable.sourceOffsets.size === 0 &&
+      mutable.activeFiles.size > 0 &&
+      (mutable.hasMaterializerTransaction || mutable.hasSourceOffsetFormatMarker)
+    ) {
+      throw new TableflowError(
+        'SCHEMA_UNSUPPORTED',
+        `Delta checkpoint at version ${mutable.version} has no Kafka offsets for a nonempty table`,
+      );
+    }
+    const snapshot = await this.#applySourceMarker(snapshotFromMutable(mutable), signal);
+    this.#snapshotCache = snapshot;
+    return snapshot;
+  }
+
+  async #applyLogActions(
+    mutable: MutableDeltaSnapshot,
+    actions: readonly Record<string, unknown>[],
+    version: bigint,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    applyActions(mutable, actions, this.#appId);
+    await this.#restoreOffsetsIfNeeded(mutable, actions, version, signal);
+  }
+
+  async #restoreOffsetsIfNeeded(
+    mutable: MutableDeltaSnapshot,
+    actions: readonly Record<string, unknown>[],
+    version: bigint,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const info = actions
+      .map((action) => object(action['commitInfo']))
+      .find((action) => action?.['operation'] === 'RESTORE');
+    if (!info) return;
+    const target = transactionVersion(object(info['operationParameters'])?.['version']);
+    if (target === undefined || target >= version) {
+      throw logError(
+        `Delta RESTORE at version ${version} has no usable target version; recover its Kafka checkpoint before continuing`,
+      );
+    }
+    const restored = await this.#loadSnapshot(signal, target);
+    if (
+      !restored ||
+      (!restored.hasMaterializerTransaction &&
+        !restored.hasSourceOffsetFormatMarker &&
+        restored.sourceOffsets.size === 0) ||
+      (restored.sourceOffsets.size === 0 && !restored.sourceOffsetsReset && restored.activeFiles.length > 0)
+    ) {
+      throw logError(
+        `Delta RESTORE target version ${target} has no complete Kafka checkpoint; recover it before continuing`,
+      );
+    }
+    const previous = mutable.sourceOffsets;
+    mutable.sourceOffsets = new Map(restored.sourceOffsets);
+    for (const [key, offset] of previous) {
+      if (!mutable.sourceOffsets.has(key)) mutable.sourceOffsets.set(key, { ...offset, nextOffset: 0n });
+    }
+    mutable.sourceOffsetsFromMetadata = true;
+    mutable.sourceOffsetsFromCommitInfo = false;
+  }
+
+  async #checkRestoresBeforeCheckpoint(mutable: MutableDeltaSnapshot, signal?: AbortSignal): Promise<void> {
+    const lastWrite = mutable.materializerTxnVersion;
+    if (lastWrite === undefined || lastWrite >= mutable.version) return;
+    // Checkpoint files omit commitInfo, so inspect commits since the last Tableflow write.
+    for (let version = lastWrite + 1n; version <= mutable.version; version += 1n) {
+      signal?.throwIfAborted();
+      let bytes: Uint8Array;
+      try {
+        bytes = await this.#fileIO.read(
+          tablePath(this.#location, `_delta_log/${commitName(version)}`),
+          signal,
+        );
+      } catch (cause) {
+        throw logError(
+          `Cannot check Delta version ${version} for RESTORE; retain its commit JSON or recover the Kafka checkpoint`,
+          cause,
+        );
+      }
+      await this.#restoreOffsetsIfNeeded(
+        mutable,
+        parseCommit(decodeUtf8(bytes, 'Delta transaction log')),
+        version,
+        signal,
+      );
+    }
   }
 
   async #loadCheckpoint(
@@ -1829,6 +2090,8 @@ export class DeltaTableWriter {
       metadata: undefined,
       protocol: undefined,
       activeFiles: new Map(),
+      removedFiles: new Map(),
+      transactions: new Map(),
       sourceOffsets: new Map(),
       sourceTxnOffsets: new Map(),
       hasMaterializerTransaction: false,
@@ -1840,7 +2103,9 @@ export class DeltaTableWriter {
     try {
       for (const path of paths) {
         const bytes = await this.#fileIO.read(path, signal);
-        const rows = await decodeParquet(bytes, DELTA_CHECKPOINT_SCHEMA);
+        const rows = await decodeParquet(bytes, DELTA_CHECKPOINT_SCHEMA, {
+          nameMapping: parquetNameMapping(DELTA_CHECKPOINT_SCHEMA),
+        });
         for (const row of rows) applyActions(mutable, checkpointActions(row), this.#appId);
       }
       mutable.version = version;
@@ -1848,6 +2113,41 @@ export class DeltaTableWriter {
     } catch (cause) {
       if (cause instanceof TableflowError) throw cause;
       throw logError(`Could not load Delta checkpoint at version ${version}`, cause);
+    }
+  }
+
+  async #writeCheckpointIfDue(snapshot: DeltaTableSnapshot, signal?: AbortSignal): Promise<void> {
+    if (snapshot.version === 0n || snapshot.version % 10n !== 0n) return;
+    const rows: Record<string, unknown>[] = [
+      {
+        metaData: {
+          ...snapshot.metadata,
+          format: { ...snapshot.metadata.format, options: snapshot.metadata.format.options },
+          configuration: snapshot.metadata.configuration,
+        },
+      },
+      { protocol: snapshot.protocol },
+      ...snapshot.activeFiles.map((add) => ({ add })),
+      ...snapshot.removedFiles.map((remove) => ({ remove })),
+      ...snapshot.transactions.map((txn) => ({ txn })),
+    ];
+    let bytes: Uint8Array;
+    try {
+      bytes = encodeParquet(DELTA_CHECKPOINT_SCHEMA, rows);
+    } catch (cause) {
+      throw logError(`Could not encode the Delta checkpoint at version ${snapshot.version}`, cause);
+    }
+    const checkpointPath = tablePath(
+      this.#location,
+      `_delta_log/${commitName(snapshot.version).slice(0, -5)}.checkpoint.parquet`,
+    );
+    await this.#fileIO.writeIfAbsent(checkpointPath, bytes, signal);
+    const hintPath = tablePath(this.#location, '_delta_log/_last_checkpoint');
+    const hint = new TextEncoder().encode(`{"version":${snapshot.version},"size":${rows.length}}`);
+    if (this.#fileIO.replace) {
+      await this.#fileIO.replace(hintPath, hint, signal);
+    } else {
+      await this.#fileIO.writeIfAbsent(hintPath, hint, signal);
     }
   }
 
@@ -1886,6 +2186,7 @@ export class DeltaTableWriter {
     schema: Schema,
     signal?: AbortSignal,
     statsColumns?: readonly [string, string],
+    bucket?: number,
   ): Promise<{ add: DeltaAddFile; fullPath: string }> {
     let bytes: Uint8Array;
     try {
@@ -1906,36 +2207,56 @@ export class DeltaTableWriter {
         modificationTime: Date.now(),
         dataChange: true,
         ...(stats !== undefined && { stats }),
+        ...(bucket !== undefined && { tags: { [MERGE_BUCKET_TAG]: String(bucket) } }),
       },
     };
   }
 
-  async #readCurrentRows(
+  async *#readCurrentRows(
     snapshot: DeltaTableSnapshot,
-    files: readonly DeltaAddFile[],
+    file: DeltaAddFile,
     signal?: AbortSignal,
-  ): Promise<Record<string, unknown>[]> {
-    const rows: Record<string, unknown>[] = [];
-    for (const file of files) {
-      try {
-        const bytes = await this.#fileIO.read(actionPathToLocation(this.#location, file.path), signal);
-        const decoded = await decodeParquet(bytes, deltaParquetSchema(snapshot.schema));
-        rows.push(...decoded.map((row) => ({ ...row })));
-      } catch (cause) {
-        throw logError(`Could not read active Delta data file '${file.path}' for UPSERT`, cause);
+  ): AsyncGenerator<Record<string, unknown>> {
+    const location = actionPathToLocation(this.#location, file.path);
+    try {
+      const readRange = this.#fileIO.readRange;
+      const bytes = readRange ? undefined : await this.#fileIO.read(location, signal);
+      if (bytes && bytes.byteLength !== file.size)
+        throw logError(`Delta data file '${file.path}' has an unexpected size`);
+      const ranges = {
+        size: file.size,
+        read: (offset: number, length: number, readSignal?: AbortSignal) =>
+          readRange
+            ? readRange.call(
+                this.#fileIO,
+                location,
+                BigInt(offset),
+                length,
+                BigInt(file.size),
+                readSignal ?? signal,
+              )
+            : Promise.resolve(bytes!.subarray(offset, offset + length)),
+      };
+      const schema = deltaParquetSchema(snapshot.schema);
+      for await (const row of decodeParquetFile(ranges, schema, {
+        nameMapping: parquetNameMapping(schema),
+        ...(signal && { parquetReadSignal: signal }),
+      })) {
+        yield { ...row };
       }
+    } catch (cause) {
+      throw logError(`Could not read active Delta data file '${file.path}' for UPSERT`, cause);
     }
-    return rows;
   }
 
-  #mergeIdentity(
-    row: Record<string, unknown>,
-    columns: readonly [string, string],
-  ): string {
+  #mergeIdentity(row: Record<string, unknown>, columns: readonly [string, string]): string {
     const key = row[columns[0]];
     const partition = row[columns[1]];
     if (typeof key !== 'string' || typeof partition !== 'number' || !Number.isSafeInteger(partition)) {
-      throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta UPSERT row has no raw key and partition identity');
+      throw new TableflowError(
+        'KAFKA_RECORD_INVALID',
+        'Delta UPSERT row has no raw key and partition identity',
+      );
     }
     return `${partition}\u0000${key}`;
   }
@@ -1954,17 +2275,52 @@ export class DeltaTableWriter {
     return this.#mergeIdentity(row, columns);
   }
 
+  async #cleanStagedFilesAfterConflict(
+    stagedPaths: readonly string[],
+    conflictingVersion: bigint,
+    activeFiles: readonly DeltaAddFile[],
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (stagedPaths.length === 0) return;
+    let actions: Record<string, unknown>[];
+    try {
+      actions = parseCommit(
+        decodeUtf8(
+          await this.#fileIO.read(
+            tablePath(this.#location, `_delta_log/${commitName(conflictingVersion)}`),
+            signal,
+          ),
+          'Delta conflict commit',
+        ),
+      );
+    } catch {
+      return;
+    }
+    const committedPaths = new Set(
+      actions.flatMap((action) => {
+        const addPath = object(action['add'])?.['path'];
+        return typeof addPath === 'string' ? [actionPathToLocation(this.#location, addPath)] : [];
+      }),
+    );
+    if (stagedPaths.some((path) => committedPaths.has(path))) return;
+    await this.#cleanOrphanFiles(stagedPaths, activeFiles);
+  }
+
   async #cleanOrphanFiles(
     stagedPaths: readonly string[],
     activeFiles: readonly DeltaAddFile[],
   ): Promise<void> {
     const active = new Set(activeFiles.map((file) => actionPathToLocation(this.#location, file.path)));
-    await Promise.all(stagedPaths.filter((path) => !active.has(path)).map(async (path) => {
-      try {
-        await this.#fileIO.delete(path);
-      } catch {
-        // An unreferenced data file is safe to leave for later storage cleanup.
-      }
-    }));
+    await Promise.all(
+      stagedPaths
+        .filter((path) => !active.has(path))
+        .map(async (path) => {
+          try {
+            await this.#fileIO.delete(path);
+          } catch {
+            // An unreferenced data file is safe to leave for later storage cleanup.
+          }
+        }),
+    );
   }
 }
