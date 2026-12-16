@@ -5,6 +5,8 @@ import {
   decodeConfluentProtobuf,
   protobufEvolutionSchema,
   protobufFieldDefinitions,
+  protobufMessageIsRecord,
+  protobufSchemaForMessage,
 } from '../dist/protobuf-schema.js';
 
 const source = `syntax = "proto3";
@@ -39,16 +41,29 @@ test('compiles Protobuf schemas, imports, packages, and reflected field types', 
   assert.equal(compiled.packageName, 'shop');
   assert.equal(compiled.topLevelMessageCount, 1);
   const message = compiled.root.lookupType('shop.Order');
+  const described = protobufSchemaForMessage(compiled, '.shop.Order');
+  assert.equal(described.messageType.fullName, message.fullName);
+  assert.equal(described.fields.length, protobufFieldDefinitions(message).length);
+  assert.equal(protobufMessageIsRecord(message.encode({ id: 'x' }).finish(), compiled, false), true);
+  assert.throws(() => protobufSchemaForMessage(compiled, 'shop.Missing'), {
+    code: 'SCHEMA_UNSUPPORTED',
+    message: /was not found/u,
+  });
   const fields = protobufFieldDefinitions(message);
   assert.equal(fields.find((field) => field.name === 'id').type, 'string');
   assert.equal(fields.find((field) => field.name === 'amount').type, 'long');
   assert.equal(fields.find((field) => field.name === 'exact_amount').type, 'decimal(20,0)');
   assert.equal(fields.find((field) => field.name === 'payload').type, 'binary');
   assert.deepEqual(fields.find((field) => field.name === 'tags').type, {
-    type: 'list', element: 'string', elementRequired: true,
+    type: 'list',
+    element: 'string',
+    elementRequired: true,
   });
   assert.deepEqual(fields.find((field) => field.name === 'counts').type, {
-    type: 'map', key: 'string', value: 'int', valueRequired: true,
+    type: 'map',
+    key: 'string',
+    value: 'int',
+    valueRequired: true,
   });
   assert.equal(fields.find((field) => field.name === 'status').type, 'string');
   assert.equal(fields.find((field) => field.name === 'address').type.type, 'struct');
@@ -60,7 +75,9 @@ test('compiles Protobuf schemas, imports, packages, and reflected field types', 
   assert.equal(evolution.type, 'record');
   assert.equal(evolution.fields.find((field) => field.name === 'amount').protobufId, 2);
   assert.deepEqual(protobufFieldDefinitions(compiled.root.lookupType('shop.Order.Address'))[0], {
-    name: 'city', type: 'string', required: false,
+    name: 'city',
+    type: 'string',
+    required: false,
   });
 });
 
@@ -73,10 +90,10 @@ test('normalizes Protobuf values, enums, maps, messages, well-known types, and J
     exact_amount: '18446744073709551615',
     payload: Uint8Array.of(1, 2),
     tags: ['fresh', 'sale'],
-    counts: { '3': 4 },
+    counts: { 3: 4 },
     status: 'READY',
     address: { city: 'Berlin' },
-    created_at: { seconds: '2', nanos: 500 },
+    created_at: { seconds: '2', nanos: 500_000 },
     duration: { seconds: '3', nanos: 0 },
     label: { value: 'priority' },
     dynamic: { stringValue: 'hello' },
@@ -90,7 +107,7 @@ test('normalizes Protobuf values, enums, maps, messages, well-known types, and J
   assert.deepEqual([...decoded.value.counts.entries()], [['3', 4]]);
   assert.equal(decoded.value.status, 'READY');
   assert.deepEqual(decoded.value.address, { city: 'Berlin' });
-  assert.equal(decoded.value.created_at, 2_000_000n);
+  assert.equal(decoded.value.created_at, 2_000_500n);
   assert.equal(decoded.value.duration, 3_000_000n);
   assert.equal(decoded.value.label, 'priority');
   assert.equal(decoded.value.dynamic, '"hello"');
@@ -121,16 +138,41 @@ test('decodes Confluent top-level and nested message indexes', () => {
 });
 
 test('rejects malformed schemas, recursion, invalid frames, and unsupported unframed message sets', () => {
-  assert.throws(() => compileProtobufSchema([]), { code: 'SCHEMA_UNSUPPORTED', message: /no Protobuf schemas/u });
-  assert.throws(() => compile('syntax = "proto3"; package p; message {'), { code: 'SCHEMA_UNSUPPORTED', message: /Could not parse/u });
-  assert.throws(() => compile('syntax = "proto3"; package p; enum Only { X = 0; }'), { code: 'SCHEMA_UNSUPPORTED', message: /at least one top-level message/u });
+  assert.throws(() => compileProtobufSchema([]), {
+    code: 'SCHEMA_UNSUPPORTED',
+    message: /no Protobuf schemas/u,
+  });
+  assert.throws(() => compile('syntax = "proto3"; package p; message {'), {
+    code: 'SCHEMA_UNSUPPORTED',
+    message: /Could not parse/u,
+  });
+  assert.throws(() => compile('syntax = "proto3"; package p; enum Only { X = 0; }'), {
+    code: 'SCHEMA_UNSUPPORTED',
+    message: /at least one top-level message/u,
+  });
   const recursive = compile('syntax = "proto3"; package p; message Node { Node child = 1; }');
-  assert.throws(() => protobufFieldDefinitions(recursive.root.lookupType('p.Node')), { code: 'SCHEMA_UNSUPPORTED', message: /Recursive Protobuf/u });
-  assert.throws(() => protobufEvolutionSchema(recursive.root.lookupType('p.Node')), { code: 'SCHEMA_UNSUPPORTED', message: /Recursive Protobuf/u });
-  assert.throws(() => decodeConfluentProtobuf(Buffer.from([0]), recursive, true), { code: 'KAFKA_RECORD_INVALID', message: /invalid Confluent/u });
-  const multiple = compile('syntax = "proto3"; package p; message A { string value = 1; } message B { string value = 1; }');
-  assert.throws(() => decodeConfluentProtobuf(new Uint8Array(), multiple, false), { code: 'SCHEMA_UNSUPPORTED', message: /exactly one top-level message/u });
-  assert.throws(() => decodeConfluentProtobuf(Buffer.from([0, 0, 0, 0, 1, 1]), compile(), true), { code: 'KAFKA_RECORD_INVALID' });
+  assert.throws(() => protobufFieldDefinitions(recursive.root.lookupType('p.Node')), {
+    code: 'SCHEMA_UNSUPPORTED',
+    message: /Recursive Protobuf/u,
+  });
+  assert.throws(() => protobufEvolutionSchema(recursive.root.lookupType('p.Node')), {
+    code: 'SCHEMA_UNSUPPORTED',
+    message: /Recursive Protobuf/u,
+  });
+  assert.throws(() => decodeConfluentProtobuf(Buffer.from([0]), recursive, true), {
+    code: 'KAFKA_RECORD_INVALID',
+    message: /invalid Confluent/u,
+  });
+  const multiple = compile(
+    'syntax = "proto3"; package p; message A { string value = 1; } message B { string value = 1; }',
+  );
+  assert.throws(() => decodeConfluentProtobuf(new Uint8Array(), multiple, false), {
+    code: 'SCHEMA_UNSUPPORTED',
+    message: /exactly one top-level message/u,
+  });
+  assert.throws(() => decodeConfluentProtobuf(Buffer.from([0, 0, 0, 0, 1, 1]), compile(), true), {
+    code: 'KAFKA_RECORD_INVALID',
+  });
 });
 
 test('maps scalar field families and rejects unsupported schema references', () => {
@@ -160,8 +202,18 @@ test('maps scalar field families and rejects unsupported schema references', () 
   assert.equal(fields.find((field) => field.name === 's64z').type, 'long');
   const values = compiled.root.lookupType('primitives.Values');
   const valid = values.fromObject({
-    f64: 1, f32: 1, s32: -1, u32: 1, s64: -1, u64: '1', yes: true, raw: Uint8Array.of(1),
-    i32: -2, sf32: -3, f32u: 4, s64z: '-5',
+    f64: 1,
+    f32: 1,
+    s32: -1,
+    u32: 1,
+    s64: -1,
+    u64: '1',
+    yes: true,
+    raw: Uint8Array.of(1),
+    i32: -2,
+    sf32: -3,
+    f32u: 4,
+    s64z: '-5',
   });
   const decoded = decodeConfluentProtobuf(values.encode(valid).finish(), compiled, false);
   assert.equal(decoded.value.note, null);
@@ -171,7 +223,8 @@ test('maps scalar field families and rejects unsupported schema references', () 
   assert.equal(decoded.value.s64z, -5n);
 
   assert.throws(() => compile('syntax = "proto3"; package p; message A { Missing value = 1; }'), {
-    code: 'SCHEMA_UNSUPPORTED', message: /references could not be resolved/u,
+    code: 'SCHEMA_UNSUPPORTED',
+    message: /references could not be resolved/u,
   });
 });
 
@@ -190,10 +243,10 @@ test('maps the full Google Protobuf wrapper family', () => {
       google.protobuf.BytesValue bytes_value = 9;
     }`);
   const fields = protobufFieldDefinitions(compiled.root.lookupType('wrappers.Values'));
-  assert.deepEqual(fields.map((field) => field.type), [
-    'double', 'float', 'int', 'long', 'long', 'decimal(20,0)',
-    'boolean', 'string', 'binary',
-  ]);
+  assert.deepEqual(
+    fields.map((field) => field.type),
+    ['double', 'float', 'int', 'long', 'long', 'decimal(20,0)', 'boolean', 'string', 'binary'],
+  );
 });
 
 test('supports package-less schemas and reports malformed reference schemas', () => {
@@ -206,48 +259,64 @@ test('supports package-less schemas and reports malformed reference schemas', ()
   const missingPackage = compile('syntax = "proto3"; package missing; message Root { int32 id = 1; }');
   missingPackage.root.remove(missingPackage.root.lookup('missing'));
   assert.throws(() => decodeConfluentProtobuf(Uint8Array.of(), missingPackage, false), {
-    code: 'SCHEMA_UNSUPPORTED', message: /package 'missing' was not found/u,
+    code: 'SCHEMA_UNSUPPORTED',
+    message: /package 'missing' was not found/u,
   });
 
-  assert.throws(() => compileProtobufSchema([
-    { schema: 'syntax = "proto3"; package p; message Root {}' },
-    { schema: 'syntax = "proto3"; package p; message {' },
-  ]), { code: 'SCHEMA_UNSUPPORTED', message: /schema reference/u });
+  assert.throws(
+    () =>
+      compileProtobufSchema([
+        { schema: 'syntax = "proto3"; package p; message Root {}' },
+        { schema: 'syntax = "proto3"; package p; message {' },
+      ]),
+    { code: 'SCHEMA_UNSUPPORTED', message: /schema reference/u },
+  );
 });
 
 test('validates every Confluent Protobuf message index boundary and malformed payload', () => {
-  const compiled = compile('syntax = "proto3"; package p; message First { message Nested { string value = 1; } }');
+  const compiled = compile(
+    'syntax = "proto3"; package p; message First { message Nested { string value = 1; } }',
+  );
   const frame = (indexes) => Buffer.concat([Buffer.from([0, 0, 0, 0, 1]), Buffer.from(indexes)]);
   assert.throws(() => decodeConfluentProtobuf(frame([0x80]), compiled, true), {
-    code: 'KAFKA_RECORD_INVALID', message: /truncated/u,
+    code: 'KAFKA_RECORD_INVALID',
+    message: /truncated/u,
   });
   assert.throws(() => decodeConfluentProtobuf(frame(Array(10).fill(0x80)), compiled, true), {
-    code: 'KAFKA_RECORD_INVALID', message: /too large/u,
+    code: 'KAFKA_RECORD_INVALID',
+    message: /too large/u,
   });
   assert.throws(() => decodeConfluentProtobuf(frame([1]), compiled, true), {
-    code: 'KAFKA_RECORD_INVALID', message: /depth/u,
+    code: 'KAFKA_RECORD_INVALID',
+    message: /depth/u,
   });
   assert.throws(() => decodeConfluentProtobuf(frame([0x82, 0x02]), compiled, true), {
-    code: 'KAFKA_RECORD_INVALID', message: /depth/u,
+    code: 'KAFKA_RECORD_INVALID',
+    message: /depth/u,
   });
   assert.throws(() => decodeConfluentProtobuf(frame([2, 1]), compiled, true), {
-    code: 'KAFKA_RECORD_INVALID', message: /index is invalid/u,
+    code: 'KAFKA_RECORD_INVALID',
+    message: /index is invalid/u,
   });
   assert.throws(() => decodeConfluentProtobuf(frame([2, 2]), compiled, true), {
-    code: 'KAFKA_RECORD_INVALID', message: /top-level message index/u,
+    code: 'KAFKA_RECORD_INVALID',
+    message: /top-level message index/u,
   });
   assert.throws(() => decodeConfluentProtobuf(frame([4, 0, 2]), compiled, true), {
-    code: 'KAFKA_RECORD_INVALID', message: /nested message index/u,
+    code: 'KAFKA_RECORD_INVALID',
+    message: /nested message index/u,
   });
   assert.throws(() => decodeConfluentProtobuf(frame([0, 0x80]), compiled, true), {
-    code: 'KAFKA_RECORD_INVALID', message: /not a valid Protobuf/u,
+    code: 'KAFKA_RECORD_INVALID',
+    message: /not a valid Protobuf/u,
   });
 
   const removed = compile('syntax = "proto3"; package p; message Only { string value = 1; }');
   const type = removed.root.lookupType('p.Only');
   type.parent.remove(type);
   assert.throws(() => decodeConfluentProtobuf(frame([0]), removed, true), {
-    code: 'KAFKA_RECORD_INVALID', message: /message index was not found/u,
+    code: 'KAFKA_RECORD_INVALID',
+    message: /message index was not found/u,
   });
 });
 
@@ -270,8 +339,8 @@ test('normalizes Protobuf JSON values, map keys, and implicit defaults', () => {
   const messageType = compiled.root.lookupType('rich.Values');
   const input = messageType.fromObject({
     flags: { true: 'yes' },
-    counts: { '3': 'three' },
-    long_counts: { '4': 5 },
+    counts: { 3: 'three' },
+    long_counts: { 4: 5 },
     number: { numberValue: 2 },
     text: { stringValue: 'hello' },
     flag: { boolValue: true },
@@ -295,10 +364,137 @@ test('normalizes Protobuf JSON values, map keys, and implicit defaults', () => {
   assert.equal(decoded.value.list, '["item"]');
 
   const defaults = compile(`syntax = "proto3"; package defaults; message Defaults {
-    int64 count = 1; enum State { UNKNOWN = 0; READY = 1; } State state = 2;
+    int64 count = 1; enum State { UNKNOWN = 0; READY = 1; } State state = 2; bytes payload = 3;
   }`);
   const defaultType = defaults.root.lookupType('defaults.Defaults');
   const defaultValue = decodeConfluentProtobuf(defaultType.encode({}).finish(), defaults, false).value;
   assert.equal(defaultValue.count, 0n);
   assert.equal(defaultValue.state, 'UNKNOWN');
+  assert.ok(defaultValue.payload instanceof Uint8Array);
+  assert.deepEqual([...defaultValue.payload], []);
+});
+
+test('rejects invalid Protobuf JSON variants, maps, and required values', () => {
+  const variants = compile(`syntax = "proto3"; package variants;
+    import "google/protobuf/struct.proto";
+    message Values {
+      google.protobuf.Value value = 1;
+      google.protobuf.Struct structure = 2;
+      google.protobuf.ListValue list = 3;
+      map<int32, string> counts = 4;
+      repeated string tags = 5;
+    }`);
+  const type = variants.root.lookupType('variants.Values');
+  for (const value of [{ value: {} }, { value: { nullValue: 1 } }, { value: { numberValue: Number.NaN } }]) {
+    const bytes = type.encode(type.fromObject(value)).finish();
+    assert.throws(() => decodeConfluentProtobuf(bytes, variants, false), {
+      code: 'KAFKA_RECORD_INVALID',
+    });
+  }
+
+  const originalToObject = type.toObject;
+  try {
+    type.toObject = () => ({ structure: { fields: [] } });
+    assert.throws(() => decodeConfluentProtobuf(Uint8Array.of(), variants, false), {
+      code: 'KAFKA_RECORD_INVALID',
+      message: /Struct fields are invalid/u,
+    });
+    type.toObject = () => ({ list: { values: 'not-an-array' } });
+    assert.throws(() => decodeConfluentProtobuf(Uint8Array.of(), variants, false), {
+      code: 'KAFKA_RECORD_INVALID',
+      message: /ListValue values are invalid/u,
+    });
+    type.toObject = () => ({ counts: [] });
+    assert.throws(() => decodeConfluentProtobuf(Uint8Array.of(), variants, false), {
+      code: 'KAFKA_RECORD_INVALID',
+      message: /map field 'counts' is invalid/u,
+    });
+    type.toObject = () => ({ counts: { invalid: 'x' } });
+    assert.throws(() => decodeConfluentProtobuf(Uint8Array.of(), variants, false), {
+      code: 'KAFKA_RECORD_INVALID',
+      message: /map key 'invalid' is invalid/u,
+    });
+    type.toObject = () => ({ tags: 'not-an-array' });
+    assert.throws(() => decodeConfluentProtobuf(Uint8Array.of(), variants, false), {
+      code: 'KAFKA_RECORD_INVALID',
+      message: /repeated field 'tags' is invalid/u,
+    });
+    type.toObject = () => [];
+    assert.throws(() => decodeConfluentProtobuf(Uint8Array.of(), variants, false), {
+      code: 'KAFKA_RECORD_INVALID',
+      message: /did not decode to an object/u,
+    });
+    type.toObject = () => ({ value: [] });
+    assert.throws(() => decodeConfluentProtobuf(Uint8Array.of(), variants, false), {
+      code: 'KAFKA_RECORD_INVALID',
+      message: /JSON value value is invalid/u,
+    });
+  } finally {
+    type.toObject = originalToObject;
+  }
+
+  const required = compile('syntax = "proto2"; package required; message Value { required string id = 1; }');
+  assert.throws(() => decodeConfluentProtobuf(Uint8Array.of(), required, false), {
+    code: 'KAFKA_RECORD_INVALID',
+  });
+
+  const timestamps = compile(`syntax = "proto3"; package times;
+    import "google/protobuf/timestamp.proto";
+    import "google/protobuf/duration.proto";
+    message Values { google.protobuf.Timestamp timestamp = 1; google.protobuf.Duration duration = 2; }
+  `);
+  const timestampType = timestamps.root.lookupType('times.Values');
+  for (const value of [
+    { timestamp: { seconds: '253402300800' } },
+    { timestamp: { nanos: 1 } },
+    { duration: { seconds: '1', nanos: -1_000 } },
+    { duration: { seconds: '315576000000', nanos: 1_000 } },
+  ]) {
+    const bytes = timestampType.encode(timestampType.fromObject(value)).finish();
+    assert.throws(() => decodeConfluentProtobuf(bytes, timestamps, false), {
+      code: 'KAFKA_RECORD_INVALID',
+    });
+  }
+
+  const wrappers = compile(`syntax = "proto3"; package wrapperdefaults;
+    import "google/protobuf/wrappers.proto";
+    message Values { google.protobuf.BytesValue bytes = 1; google.protobuf.Int32Value number = 2; }
+  `);
+  const wrapperType = wrappers.root.lookupType('wrapperdefaults.Values');
+  const wrapperBytes = wrapperType.encode(wrapperType.fromObject({ bytes: {}, number: {} })).finish();
+  const wrapperValue = decodeConfluentProtobuf(wrapperBytes, wrappers, false).value;
+  assert.deepEqual([...wrapperValue.bytes], []);
+  assert.equal(wrapperValue.number, 0);
+
+  const googleSchema = compile(`syntax = "proto3"; package google.protobuf;
+    message MissingValue { string other = 1; }
+  `);
+  const missingValueType = googleSchema.root.lookupType('google.protobuf.MissingValue');
+  assert.equal(
+    decodeConfluentProtobuf(missingValueType.encode({ other: 'value' }).finish(), googleSchema, false).value,
+    null,
+  );
+  googleSchema.topLevelMessageCount = 3;
+  assert.equal(protobufMessageIsRecord(Buffer.from([0, 0, 0, 0, 1, 2, 4]), googleSchema, true), false);
+});
+
+test('reports unsupported scalar mappings on mutated reflected types', () => {
+  const compiled = compile('syntax = "proto3"; package p; message Value { string id = 1; }');
+  const type = compiled.root.lookupType('p.Value');
+  type.fields['id'].type = 'unsupported-scalar';
+  assert.throws(() => protobufFieldDefinitions(type), {
+    code: 'SCHEMA_UNSUPPORTED',
+    message: /cannot be mapped/u,
+  });
+});
+
+test('rejects scalar well-known messages as root evolution schemas', () => {
+  const compiled = compile(`syntax = "proto3"; package google.protobuf;
+    message Int32Value { int32 value = 1; }
+  `);
+  const wrapper = compiled.root.lookupType('google.protobuf.Int32Value');
+  assert.throws(() => protobufEvolutionSchema(wrapper), {
+    code: 'SCHEMA_UNSUPPORTED',
+    message: /unsupported root type/u,
+  });
 });

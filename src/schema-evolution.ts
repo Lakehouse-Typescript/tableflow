@@ -18,8 +18,9 @@ function canonical(value: unknown): string {
   }
   const record = object(value);
   if (!record) return JSON.stringify(value);
-  const entries = Object.keys(record).sort().map((key) =>
-    `${JSON.stringify(key)}:${canonical(record[key])}`);
+  const entries = Object.keys(record)
+    .sort()
+    .map((key) => `${JSON.stringify(key)}:${canonical(record[key])}`);
   return `{${entries.join(',')}}`;
 }
 
@@ -56,11 +57,7 @@ function typeName(input: unknown): unknown {
   return schema ? schema['type'] : input;
 }
 
-function rejectNestedShapeChange(
-  previous: unknown,
-  next: unknown,
-  path: string,
-): void {
+function rejectNestedShapeChange(previous: unknown, next: unknown, path: string): void {
   const previousNullable = Array.isArray(previous) && previous.some((branch) => branch === 'null');
   const nextNullable = Array.isArray(next) && next.some((branch) => branch === 'null');
   if (previousNullable !== nextNullable) {
@@ -84,13 +81,19 @@ function rejectNestedShapeChange(
     if (oldValues && nextValues) {
       for (const [name, id] of Object.entries(oldValues)) {
         if (nextValues[name] !== id) {
-          throw new TableflowError('SCHEMA_EVOLUTION_REQUIRED', `Enum value '${path}.${name}' changed or was removed`);
+          throw new TableflowError(
+            'SCHEMA_EVOLUTION_REQUIRED',
+            `Enum value '${path}.${name}' changed or was removed`,
+          );
         }
       }
       return;
     }
-    if (Array.isArray(oldSymbols) && Array.isArray(nextSymbols) &&
-      oldSymbols.every((symbol, index) => nextSymbols[index] === symbol)) {
+    if (
+      Array.isArray(oldSymbols) &&
+      Array.isArray(nextSymbols) &&
+      oldSymbols.every((symbol, index) => nextSymbols[index] === symbol)
+    ) {
       return;
     }
     throw new TableflowError('SCHEMA_EVOLUTION_REQUIRED', `Enum value '${path}' changed or was removed`);
@@ -155,19 +158,13 @@ function validateFieldIdentity(
   }
 }
 
-function validateValueEvolution(
-  previous: Record<string, unknown>,
-  next: Record<string, unknown>,
-): void {
+function validateValueEvolution(previous: Record<string, unknown>, next: Record<string, unknown>): void {
   const oldFields = fields(previous, 'Previous value');
   const nextFields = fields(next, 'New value');
   for (const [name, oldField] of oldFields) {
     const nextField = nextFields.get(name);
     if (!nextField) {
-      throw new TableflowError(
-        'SCHEMA_EVOLUTION_REQUIRED',
-        `New value schema drops column '${name}'`,
-      );
+      throw new TableflowError('SCHEMA_EVOLUTION_REQUIRED', `New value schema drops column '${name}'`);
     }
     validateFieldIdentity(oldField, nextField, name);
     rejectNestedShapeChange(oldField['type'], nextField['type'], name);
@@ -199,6 +196,7 @@ export class SchemaEvolutionTracker {
     const previous = this.#latest.get(identity);
     if (previous && version < previous.version) return;
     if (previous && version === previous.version) {
+      if (previous.schema === schema) return;
       if (canonical(previous.schema) !== canonical(schema)) {
         throw new TableflowError(
           'SCHEMA_REGISTRY_INVALID',

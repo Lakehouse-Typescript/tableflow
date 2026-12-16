@@ -11,10 +11,7 @@ export interface SourceSchema {
   fields?: readonly FieldDefinition[];
 }
 
-function fieldsForSchema(
-  input: SourceSchema | undefined,
-  label: 'key' | 'value',
-): FieldDefinition[] {
+function fieldsForSchema(input: SourceSchema | undefined, label: 'key' | 'value'): FieldDefinition[] {
   if (!input) return [];
   if (input.format === 'PROTOBUF') {
     if (!input.fields) {
@@ -48,9 +45,7 @@ export function icebergSchemaForSources(
 ): Schema {
   const keyFields = fieldsForSchema(key, 'key');
   return icebergSchemaFromFields(
-    keyFieldsMayBeMissing
-      ? keyFields.map((field) => ({ ...field, required: false }))
-      : keyFields,
+    keyFieldsMayBeMissing ? keyFields.map((field) => ({ ...field, required: false })) : keyFields,
     fieldsForSchema(value, 'value'),
     metadataNames,
     true,

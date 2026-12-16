@@ -1,6 +1,7 @@
 import { Buffer } from 'node:buffer';
 import { createRequire } from 'node:module';
 import { Ajv, type AnySchema, type AnySchemaObject, type ValidateFunction } from 'ajv';
+import { RE2JS } from 're2js';
 import type { FieldDefinition, TypeDefinition } from 'iceberg-typescript';
 import { TableflowError } from './errors.js';
 import { decimalStringFromNumber, exactInteger, LosslessJsonNumber } from './json-number.js';
@@ -33,6 +34,13 @@ export interface JsonSchemaReference {
 }
 
 const exactNumberKeyword = 'tableflowExactJsonNumber';
+const MAX_SCHEMA_EXPANSION_NODES = 10_000;
+const MAX_SCHEMA_EXPANSION_DEPTH = 128;
+
+const re2RegExp = Object.assign(
+  (pattern: string, flags: string) => RE2JS.compile(RE2JS.translateRegExp(new RegExp(pattern, flags))),
+  { code: 'RE2JS' },
+);
 
 interface ExactDecimal {
   coefficient: bigint;
@@ -114,7 +122,7 @@ function compareDecimals(left: ExactDecimal, right: ExactDecimal): number {
 function isMultipleOf(value: ExactDecimal, divisor: ExactDecimal): boolean {
   if (divisor.coefficient <= 0n) return false;
   if (value.coefficient === 0n) return true;
-  const abs = (number: bigint) => number < 0n ? -number : number;
+  const abs = (number: bigint) => (number < 0n ? -number : number);
   let numerator = abs(value.coefficient);
   let denominator = divisor.coefficient;
   let left = numerator;
@@ -174,12 +182,18 @@ function exactJsonEqual(left: unknown, right: unknown): boolean {
   if (isNumericJsonValue(left) || isNumericJsonValue(right)) {
     const leftNumber = decimalValue(left);
     const rightNumber = decimalValue(right);
-    return leftNumber !== undefined && rightNumber !== undefined && compareDecimals(leftNumber, rightNumber) === 0;
+    return (
+      leftNumber !== undefined && rightNumber !== undefined && compareDecimals(leftNumber, rightNumber) === 0
+    );
   }
   if (left === right) return true;
   if (Array.isArray(left) || Array.isArray(right)) {
-    return Array.isArray(left) && Array.isArray(right) && left.length === right.length &&
-      left.every((item, index) => exactJsonEqual(item, right[index]));
+    return (
+      Array.isArray(left) &&
+      Array.isArray(right) &&
+      left.length === right.length &&
+      left.every((item, index) => exactJsonEqual(item, right[index]))
+    );
   }
   if (typeof left !== 'object' || left === null || typeof right !== 'object' || right === null) {
     return false;
@@ -188,8 +202,12 @@ function exactJsonEqual(left: unknown, right: unknown): boolean {
   const rightRecord = right as Record<string, unknown>;
   const leftKeys = Object.keys(leftRecord);
   const rightKeys = Object.keys(rightRecord);
-  return leftKeys.length === rightKeys.length && leftKeys.every((key) =>
-    Object.hasOwn(rightRecord, key) && exactJsonEqual(leftRecord[key], rightRecord[key]));
+  return (
+    leftKeys.length === rightKeys.length &&
+    leftKeys.every(
+      (key) => Object.hasOwn(rightRecord, key) && exactJsonEqual(leftRecord[key], rightRecord[key]),
+    )
+  );
 }
 
 function canonicalNumeric(value: unknown): string | undefined {
@@ -212,7 +230,10 @@ function exactRulesForSchema(
       );
     }
     if (keyword === 'multipleOf' && decimalValue(schema[keyword])!.coefficient <= 0n) {
-      throw new TableflowError('SCHEMA_REGISTRY_INVALID', "JSON Schema 'multipleOf' must be greater than zero");
+      throw new TableflowError(
+        'SCHEMA_REGISTRY_INVALID',
+        "JSON Schema 'multipleOf' must be greater than zero",
+      );
     }
     rules[keyword] = schema[keyword];
     hasRules = true;
@@ -292,8 +313,11 @@ function exactRulesValid(rules: ExactNumberRules, candidate: unknown, raw: unkno
 
   const value = decimalValue(raw);
   if (value === undefined) return false;
-  if (rules.integer && (value.scale > 0n ||
-    (rules.draft4 && raw instanceof LosslessJsonNumber && /[.eE]/u.test(raw.text)))) return false;
+  if (
+    rules.integer &&
+    (value.scale > 0n || (rules.draft4 && raw instanceof LosslessJsonNumber && /[.eE]/u.test(raw.text)))
+  )
+    return false;
   const multipleOf = rules.multipleOf === undefined ? undefined : decimalValue(rules.multipleOf);
   if (multipleOf && !isMultipleOf(value, multipleOf)) return false;
 
@@ -301,7 +325,7 @@ function exactRulesValid(rules: ExactNumberRules, candidate: unknown, raw: unkno
     const minimum = decimalValue(rules.minimum)!;
     const result = compareDecimals(value, minimum);
     const exclusive = rules.draft4
-      ? rules.exclusiveMinimum === true
+      ? rules.exclusiveMinimum === true && result <= 0
       : rules.hasExclusiveMinimum && compareDecimals(value, decimalValue(rules.exclusiveMinimum)!) <= 0;
     if (result < 0 || exclusive) return false;
   }
@@ -309,14 +333,24 @@ function exactRulesValid(rules: ExactNumberRules, candidate: unknown, raw: unkno
     const maximum = decimalValue(rules.maximum)!;
     const result = compareDecimals(value, maximum);
     const exclusive = rules.draft4
-      ? rules.exclusiveMaximum === true
+      ? rules.exclusiveMaximum === true && result >= 0
       : rules.hasExclusiveMaximum && compareDecimals(value, decimalValue(rules.exclusiveMaximum)!) >= 0;
     if (result > 0 || exclusive) return false;
   }
-  if (!rules.draft4 && rules.hasExclusiveMinimum && rules.minimum === undefined &&
-    compareDecimals(value, decimalValue(rules.exclusiveMinimum)!) <= 0) return false;
-  if (!rules.draft4 && rules.hasExclusiveMaximum && rules.maximum === undefined &&
-    compareDecimals(value, decimalValue(rules.exclusiveMaximum)!) >= 0) return false;
+  if (
+    !rules.draft4 &&
+    rules.hasExclusiveMinimum &&
+    rules.minimum === undefined &&
+    compareDecimals(value, decimalValue(rules.exclusiveMinimum)!) <= 0
+  )
+    return false;
+  if (
+    !rules.draft4 &&
+    rules.hasExclusiveMaximum &&
+    rules.maximum === undefined &&
+    compareDecimals(value, decimalValue(rules.exclusiveMaximum)!) >= 0
+  )
+    return false;
   return true;
 }
 
@@ -350,35 +384,51 @@ function validationSchema(
   const exactRules = exactRulesForSchema(source, draft);
   const nullable = source['nullable'] === true;
   for (const [key, value] of Object.entries(source)) {
-    if (key === 'nullable' || key === 'minimum' || key === 'maximum' ||
-      key === 'exclusiveMinimum' || key === 'exclusiveMaximum' || key === 'multipleOf' ||
+    if (
+      key === 'nullable' ||
+      key === 'minimum' ||
+      key === 'maximum' ||
+      key === 'exclusiveMinimum' ||
+      key === 'exclusiveMaximum' ||
+      key === 'multipleOf' ||
       (key === 'uniqueItems' && value === true) ||
-      (draft === 'draft-04' && source['$ref'] !== undefined &&
-        (key === 'const' || key === 'enum'))) continue;
+      (draft === 'draft-04' && source['$ref'] !== undefined && (key === 'const' || key === 'enum'))
+    )
+      continue;
     if (key === exactNumberKeyword) {
-      throw new TableflowError('SCHEMA_UNSUPPORTED', `JSON Schema keyword '${exactNumberKeyword}' is reserved`);
+      throw new TableflowError(
+        'SCHEMA_UNSUPPORTED',
+        `JSON Schema keyword '${exactNumberKeyword}' is reserved`,
+      );
     }
     if (key === 'type') {
       const originalTypeValues = Array.isArray(value) ? value : undefined;
-      const normalizedTypeValues = originalTypeValues?.map((item) => item === 'integer' ? 'number' : item);
-      const hasDuplicateTypeValues = originalTypeValues !== undefined &&
-        new Set(originalTypeValues).size !== originalTypeValues.length;
-      setRecordValue(result, key, value === 'integer'
-        ? 'number'
-        : normalizedTypeValues
-          ? hasDuplicateTypeValues
-            ? normalizedTypeValues
-            : [...new Set(normalizedTypeValues)]
-          : value);
+      const normalizedTypeValues = originalTypeValues?.map((item) => (item === 'integer' ? 'number' : item));
+      const hasDuplicateTypeValues =
+        originalTypeValues !== undefined && new Set(originalTypeValues).size !== originalTypeValues.length;
+      setRecordValue(
+        result,
+        key,
+        value === 'integer'
+          ? 'number'
+          : normalizedTypeValues
+            ? hasDuplicateTypeValues
+              ? normalizedTypeValues
+              : [...new Set(normalizedTypeValues)]
+            : value,
+      );
       continue;
     }
-    const isContainsCount = (key === 'minContains' || key === 'maxContains') &&
+    const isContainsCount =
+      (key === 'minContains' || key === 'maxContains') &&
       (draft === 'draft-2019-09' || draft === 'draft-2020-12');
-    if (['minLength', 'maxLength', 'minItems', 'maxItems', 'minProperties', 'maxProperties'].includes(key) ||
-      isContainsCount) {
+    if (
+      ['minLength', 'maxLength', 'minItems', 'maxItems', 'minProperties', 'maxProperties'].includes(key) ||
+      isContainsCount
+    ) {
       const count = decimalValue(value);
-      const draft4NonIntegerToken = draft === 'draft-04' && value instanceof LosslessJsonNumber &&
-        /[.eE]/u.test(value.text);
+      const draft4NonIntegerToken =
+        draft === 'draft-04' && value instanceof LosslessJsonNumber && /[.eE]/u.test(value.text);
       if (!count || count.coefficient < 0n || count.scale > 0n || draft4NonIntegerToken) {
         throw new TableflowError(
           'SCHEMA_REGISTRY_INVALID',
@@ -392,37 +442,63 @@ function validationSchema(
       const normalized = validationValue(value).value;
       if (key === 'enum' && Array.isArray(normalized)) {
         const seen = new Set<string>();
-        setRecordValue(result, key, normalized.filter((item) => {
-          const canonical = canonicalJson(item);
-          if (seen.has(canonical)) return false;
-          seen.add(canonical);
-          return true;
-        }));
+        setRecordValue(
+          result,
+          key,
+          normalized.filter((item) => {
+            const canonical = canonicalJson(item);
+            if (seen.has(canonical)) return false;
+            seen.add(canonical);
+            return true;
+          }),
+        );
       } else {
         setRecordValue(result, key, normalized);
       }
       continue;
     }
-    if (key === 'properties' || key === 'patternProperties' || key === 'definitions' ||
-      key === '$defs' || key === 'dependentSchemas' || key === 'dependencies') {
+    if (
+      key === 'properties' ||
+      key === 'patternProperties' ||
+      key === 'definitions' ||
+      key === '$defs' ||
+      key === 'dependentSchemas' ||
+      key === 'dependencies'
+    ) {
       if (typeof value !== 'object' || value === null || Array.isArray(value)) {
         setRecordValue(result, key, value);
       } else {
         const schemas = value as Record<string, unknown>;
-        result[key] = Object.fromEntries(Object.entries(schemas).map(([name, schema]) =>
-          [name, key === 'dependencies' && Array.isArray(schema)
-            ? schema
-            : validationSchema(schema, draft, rulesById)]));
+        result[key] = Object.fromEntries(
+          Object.entries(schemas).map(([name, schema]) => [
+            name,
+            key === 'dependencies' && Array.isArray(schema)
+              ? schema
+              : validationSchema(schema, draft, rulesById),
+          ]),
+        );
       }
-    } else if (key === 'items' || key === 'additionalProperties' ||
-      key === 'additionalItems' || key === 'unevaluatedProperties' || key === 'unevaluatedItems' ||
-      key === 'contains' || key === 'propertyNames' || key === 'not' ||
-      key === 'if' || key === 'then' || key === 'else' || key === 'contentSchema') {
+    } else if (
+      key === 'items' ||
+      key === 'additionalProperties' ||
+      key === 'additionalItems' ||
+      key === 'unevaluatedProperties' ||
+      key === 'unevaluatedItems' ||
+      key === 'contains' ||
+      key === 'propertyNames' ||
+      key === 'not' ||
+      key === 'if' ||
+      key === 'then' ||
+      key === 'else' ||
+      key === 'contentSchema'
+    ) {
       setRecordValue(result, key, validationSchema(value, draft, rulesById));
     } else if (key === 'allOf' || key === 'anyOf' || key === 'oneOf' || key === 'prefixItems') {
-      setRecordValue(result, key, Array.isArray(value)
-        ? value.map((item) => validationSchema(item, draft, rulesById))
-        : value);
+      setRecordValue(
+        result,
+        key,
+        Array.isArray(value) ? value.map((item) => validationSchema(item, draft, rulesById)) : value,
+      );
     } else {
       setRecordValue(result, key, value);
     }
@@ -458,7 +534,9 @@ function schemaDraft(schema: Record<string, unknown>): JsonSchemaDraft {
     if (!uri || uri.trim() !== uri) throw new TypeError('URI must not have surrounding whitespace');
     identifier = new URL(uri).href.replace(/#$/u, '');
   } catch (cause) {
-    throw new TableflowError('SCHEMA_REGISTRY_INVALID', 'JSON Schema $schema must be an absolute URI', { cause });
+    throw new TableflowError('SCHEMA_REGISTRY_INVALID', 'JSON Schema $schema must be an absolute URI', {
+      cause,
+    });
   }
   const draft = JSON_SCHEMA_DRAFT_IDENTIFIERS.get(identifier);
   if (draft) return draft;
@@ -471,17 +549,31 @@ function schemaIdentifier(schema: AnySchema, draft: JsonSchemaDraft): string | u
   return typeof identifier === 'string' ? identifier : undefined;
 }
 
-function assertSupportedReferenceScopes(
-  schema: AnySchema,
-  draft: JsonSchemaDraft,
-  label: string,
-): void {
+function assertSupportedReferenceScopes(schema: AnySchema, draft: JsonSchemaDraft, label: string): void {
   const idKeyword = draft === 'draft-04' ? 'id' : '$id';
   const schemaKeywords = [
-    'properties', 'patternProperties', 'definitions', '$defs', 'dependentSchemas',
-    'dependencies', 'items', 'additionalItems', 'additionalProperties', 'unevaluatedProperties',
-    'unevaluatedItems', 'contains', 'propertyNames', 'not', 'if', 'then', 'else', 'allOf',
-    'anyOf', 'oneOf', 'prefixItems', 'contentSchema',
+    'properties',
+    'patternProperties',
+    'definitions',
+    '$defs',
+    'dependentSchemas',
+    'dependencies',
+    'items',
+    'additionalItems',
+    'additionalProperties',
+    'unevaluatedProperties',
+    'unevaluatedItems',
+    'contains',
+    'propertyNames',
+    'not',
+    'if',
+    'then',
+    'else',
+    'allOf',
+    'anyOf',
+    'oneOf',
+    'prefixItems',
+    'contentSchema',
   ];
   const visit = (input: unknown, isDocumentRoot: boolean): void => {
     if (typeof input !== 'object' || input === null || Array.isArray(input)) return;
@@ -500,13 +592,23 @@ function assertSupportedReferenceScopes(
     }
     for (const keyword of schemaKeywords) {
       const child = record[keyword];
-      if (keyword === 'dependencies' && typeof child === 'object' && child !== null && !Array.isArray(child)) {
+      if (
+        keyword === 'dependencies' &&
+        typeof child === 'object' &&
+        child !== null &&
+        !Array.isArray(child)
+      ) {
         for (const dependency of Object.values(child)) {
           if (!Array.isArray(dependency)) visit(dependency, false);
         }
       } else if (typeof child === 'object' && child !== null && !Array.isArray(child)) {
-        if (keyword === 'properties' || keyword === 'patternProperties' || keyword === 'definitions' ||
-          keyword === '$defs' || keyword === 'dependentSchemas') {
+        if (
+          keyword === 'properties' ||
+          keyword === 'patternProperties' ||
+          keyword === 'definitions' ||
+          keyword === '$defs' ||
+          keyword === 'dependentSchemas'
+        ) {
           for (const childSchema of Object.values(child)) visit(childSchema, false);
         } else {
           visit(child, false);
@@ -527,45 +629,12 @@ function canonicalJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
   if (typeof value === 'object' && value !== null) {
     const record = value as Record<string, unknown>;
-    return `{${Object.keys(record).sort().map((key) =>
-      `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(',')}}`;
+    return `{${Object.keys(record)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`)
+      .join(',')}}`;
   }
   return JSON.stringify(value);
-}
-
-function resolvedReferenceAliases(
-  schema: Record<string, unknown>,
-  references: readonly JsonSchemaReference[],
-  draft: JsonSchemaDraft,
-): Map<string, AnySchema> {
-  const rootId = schemaIdentifier(schema, draft);
-  const bases = [rootId, ...references.map((reference) => schemaIdentifier(reference.schema, draft))]
-    .filter((value): value is string => value !== undefined);
-  const aliases = new Map<string, AnySchema>();
-  for (const reference of references) {
-    const referenceName = reference.name.split('#', 1)[0]!;
-    const names = new Set([referenceName, schemaIdentifier(reference.schema, draft)].filter(
-      (value): value is string => Boolean(value),
-    ));
-    for (const base of bases) {
-      try {
-        names.add(new URL(referenceName, base).href);
-      } catch {
-        // Registry reference names may be relative identifiers without a URI base.
-      }
-    }
-    for (const name of names) {
-      const existing = aliases.get(name);
-      if (existing && canonicalJson(existing) !== canonicalJson(reference.schema)) {
-        throw new TableflowError(
-          'SCHEMA_REGISTRY_INVALID',
-          `Schema Registry reference name '${name}' resolves to different schemas`,
-        );
-      }
-      aliases.set(name, reference.schema);
-    }
-  }
-  return aliases;
 }
 
 interface JsonSchemaDocument {
@@ -614,7 +683,7 @@ function referenceDocuments(
     register(reference.name, document);
     register(document.id, document);
   }
-  const bases = [root, ...documents].flatMap((document) => document.id ? [document.id] : []);
+  const bases = [root, ...documents].flatMap((document) => (document.id ? [document.id] : []));
   for (let index = 0; index < references.length; index += 1) {
     const reference = references[index]!;
     const document = documents[index]!;
@@ -630,11 +699,7 @@ function referenceDocuments(
   return { root, aliases };
 }
 
-function resolveJsonPointer(
-  schema: AnySchema,
-  pointer: string,
-  draft: JsonSchemaDraft,
-): AnySchema {
+function resolveJsonPointer(schema: AnySchema, pointer: string, draft: JsonSchemaDraft): AnySchema {
   if (!pointer) return schema;
   if (!pointer.startsWith('/')) {
     const anchor = pointer;
@@ -645,9 +710,10 @@ function resolveJsonPointer(
     const visit = (value: unknown): void => {
       if (result !== undefined || typeof value !== 'object' || value === null || Array.isArray(value)) return;
       const record = value as Record<string, unknown>;
-      const anchorId = Object.hasOwn(record, idKeyword) && typeof record[idKeyword] === 'string'
-        ? record[idKeyword] as string
-        : undefined;
+      const anchorId =
+        Object.hasOwn(record, idKeyword) && typeof record[idKeyword] === 'string'
+          ? (record[idKeyword] as string)
+          : undefined;
       let legacyAnchor: string | undefined;
       if (anchorId?.startsWith('#') && !anchorId.startsWith('#/')) {
         try {
@@ -673,7 +739,10 @@ function resolveJsonPointer(
   let value: unknown = schema;
   for (const segment of pointer.slice(1).split('/')) {
     if (/~(?:[^01]|$)/u.test(segment)) {
-      throw new TableflowError('SCHEMA_UNSUPPORTED', `JSON Schema pointer '#${pointer}' has an invalid escape`);
+      throw new TableflowError(
+        'SCHEMA_UNSUPPORTED',
+        `JSON Schema pointer '#${pointer}' has an invalid escape`,
+      );
     }
     const key = segment.replace(/~1/gu, '/').replace(/~0/gu, '~');
     if (typeof value !== 'object' || value === null || !Object.hasOwn(value, key)) {
@@ -681,11 +750,67 @@ function resolveJsonPointer(
     }
     value = (value as Record<string, unknown>)[key];
   }
-  if (typeof value !== 'boolean' &&
-    (typeof value !== 'object' || value === null || Array.isArray(value))) {
-    throw new TableflowError('SCHEMA_UNSUPPORTED', `JSON Schema pointer '#${pointer}' does not identify a schema`);
+  if (typeof value !== 'boolean' && (typeof value !== 'object' || value === null || Array.isArray(value))) {
+    throw new TableflowError(
+      'SCHEMA_UNSUPPORTED',
+      `JSON Schema pointer '#${pointer}' does not identify a schema`,
+    );
   }
   return value as AnySchema;
+}
+
+// Combine the shapes used for table mapping; validation still uses the original schemas.
+function mergeReferenceShapes(
+  target: Record<string, unknown>,
+  sibling: Record<string, unknown>,
+): Record<string, unknown> {
+  const merged = { ...target, ...sibling };
+  const asObject = (value: unknown): Record<string, unknown> | undefined =>
+    typeof value === 'object' && value !== null && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : undefined;
+  const targetProperties = asObject(target['properties']);
+  const siblingProperties = asObject(sibling['properties']);
+  if (targetProperties && siblingProperties) {
+    const properties = { ...targetProperties };
+    for (const [name, value] of Object.entries(siblingProperties)) {
+      const previous = asObject(getRecordValue(targetProperties, name));
+      const next = asObject(value);
+      setRecordValue(properties, name, previous && next ? mergeReferenceShapes(previous, next) : value);
+    }
+    merged['properties'] = properties;
+  }
+  if (Array.isArray(target['required']) && Array.isArray(sibling['required'])) {
+    merged['required'] = [...new Set([...target['required'], ...sibling['required']])];
+  }
+  const targetType = target['type'];
+  const siblingType = sibling['type'];
+  if (targetType !== undefined && siblingType !== undefined) {
+    const types = (value: unknown): unknown[] => (Array.isArray(value) ? value : [value]);
+    const accepts = (left: unknown, right: unknown) =>
+      left === right ||
+      (left === 'integer' && right === 'number') ||
+      (left === 'number' && right === 'integer');
+    const intersection = [
+      ...new Set(
+        types(targetType).flatMap((left) =>
+          types(siblingType)
+            .filter((right) => accepts(left, right))
+            .map((right) => (left === 'integer' || right === 'integer' ? 'integer' : left)),
+        ),
+      ),
+    ];
+    if (intersection.length === 0) {
+      throw new TableflowError('SCHEMA_UNSUPPORTED', 'JSON Schema $ref has incompatible type constraints');
+    }
+    merged['type'] = intersection.length === 1 ? intersection[0] : intersection;
+  }
+  for (const key of ['items', 'additionalProperties']) {
+    const left = asObject(target[key]);
+    const right = asObject(sibling[key]);
+    if (left && right) merged[key] = mergeReferenceShapes(left, right);
+  }
+  return merged;
 }
 
 export function resolveJsonSchemaReferences(
@@ -698,11 +823,20 @@ export function resolveJsonSchemaReferences(
     assertSupportedReferenceScopes(reference.schema, draft, `reference '${reference.name}'`);
   }
   const { root, aliases } = referenceDocuments(schema, references, draft);
+  let expandedNodes = 0;
   const expand = (
     input: unknown,
     document: JsonSchemaDocument,
     resolving: ReadonlySet<string>,
+    depth: number,
   ): unknown => {
+    expandedNodes += 1;
+    if (expandedNodes > MAX_SCHEMA_EXPANSION_NODES || depth > MAX_SCHEMA_EXPANSION_DEPTH) {
+      throw new TableflowError(
+        'SCHEMA_UNSUPPORTED',
+        `JSON Schema reference expansion exceeded its ${MAX_SCHEMA_EXPANSION_NODES}-node or ${MAX_SCHEMA_EXPANSION_DEPTH}-level limit`,
+      );
+    }
     if (typeof input === 'boolean') return input;
     const source = object(input, 'JSON Schema type');
     const reference = source['$ref'];
@@ -713,7 +847,7 @@ export function resolveJsonSchemaReferences(
       }
       const hash = reference.indexOf('#');
       const name = hash < 0 ? reference : reference.slice(0, hash);
-      let fragment = '';
+      let fragment: string;
       try {
         fragment = hash < 0 ? '' : decodeURIComponent(reference.slice(hash + 1));
       } catch (cause) {
@@ -734,43 +868,64 @@ export function resolveJsonSchemaReferences(
           }
         }
         if (!targetDocument) {
-          throw new TableflowError('SCHEMA_UNSUPPORTED', `JSON Schema reference '${reference}' was not provided by Schema Registry`);
+          throw new TableflowError(
+            'SCHEMA_UNSUPPORTED',
+            `JSON Schema reference '${reference}' was not provided by Schema Registry`,
+          );
         }
       }
       const target = resolveJsonPointer(targetDocument.schema, fragment, draft);
       const targetIdentity = `${targetDocument.identity}#${fragment}`;
       if (resolving.has(targetIdentity)) {
-        throw new TableflowError('SCHEMA_UNSUPPORTED', `Recursive JSON Schema reference '${reference}' cannot be mapped to an Iceberg row`);
+        throw new TableflowError(
+          'SCHEMA_UNSUPPORTED',
+          `Recursive JSON Schema reference '${reference}' cannot be mapped to an Iceberg row`,
+        );
       }
-      const expandedTarget = expand(target, targetDocument, new Set([...resolving, targetIdentity]));
+      const expandedTarget = expand(
+        target,
+        targetDocument,
+        new Set([...resolving, targetIdentity]),
+        depth + 1,
+      );
       if (typeof expandedTarget !== 'object' || expandedTarget === null || Array.isArray(expandedTarget)) {
-        throw new TableflowError('SCHEMA_UNSUPPORTED', `JSON Schema reference '${reference}' must resolve to an object schema`);
+        throw new TableflowError(
+          'SCHEMA_UNSUPPORTED',
+          `JSON Schema reference '${reference}' must resolve to an object schema`,
+        );
       }
-      if (draft === 'draft-04') {
+      if (draft === 'draft-04' || draft === 'draft-06' || draft === 'draft-07') {
         result = { ...(expandedTarget as Record<string, unknown>) };
       } else {
         const siblings = { ...source };
         delete siblings['$ref'];
-        result = { ...(expandedTarget as Record<string, unknown>), ...siblings };
+        const expandedSiblings = expand(siblings, document, resolving, depth + 1) as Record<string, unknown>;
+        return mergeReferenceShapes(expandedTarget as Record<string, unknown>, expandedSiblings);
       }
     }
 
     const expanded: Record<string, unknown> = { ...result };
     const properties = result['properties'];
     if (typeof properties === 'object' && properties !== null && !Array.isArray(properties)) {
-      expanded['properties'] = Object.fromEntries(Object.entries(properties as Record<string, unknown>)
-        .map(([name, child]) => [name, expand(child, document, resolving)]));
+      expanded['properties'] = Object.fromEntries(
+        Object.entries(properties as Record<string, unknown>).map(([name, child]) => [
+          name,
+          expand(child, document, resolving, depth + 1),
+        ]),
+      );
     }
     const items = result['items'];
-    if (Array.isArray(items)) expanded['items'] = items.map((child) => expand(child, document, resolving));
-    else if (typeof items === 'object' && items !== null) expanded['items'] = expand(items, document, resolving);
+    if (Array.isArray(items))
+      expanded['items'] = items.map((child) => expand(child, document, resolving, depth + 1));
+    else if (typeof items === 'object' && items !== null)
+      expanded['items'] = expand(items, document, resolving, depth + 1);
     const additional = result['additionalProperties'];
     if (typeof additional === 'object' && additional !== null) {
-      expanded['additionalProperties'] = expand(additional, document, resolving);
+      expanded['additionalProperties'] = expand(additional, document, resolving, depth + 1);
     }
     return expanded;
   };
-  const expanded = expand(schema, root, new Set());
+  const expanded = expand(schema, root, new Set(), 0);
   return object(expanded, 'JSON value schema root');
 }
 
@@ -787,7 +942,9 @@ function validationValue(value: unknown): { value: unknown; changed: boolean } {
     return {
       value: Number.isFinite(numeric)
         ? numeric
-        : value.text.startsWith('-') ? -Number.MAX_VALUE : Number.MAX_VALUE,
+        : value.text.startsWith('-')
+          ? -Number.MAX_VALUE
+          : Number.MAX_VALUE,
       changed: true,
     };
   }
@@ -824,14 +981,21 @@ export function compileJsonSchemaValidator(
   let activeRawValue: unknown;
   try {
     const draft = schemaDraft(schema);
-    const options = { allErrors: false, strict: false, strictNumbers: false } as const;
-    const ajv = draft === 'draft-04'
-      ? new AjvDraft04(options)
-      : draft === 'draft-2019-09'
-        ? new Ajv2019(options)
-        : draft === 'draft-2020-12'
-          ? new Ajv2020(options)
-          : new Ajv(options);
+    const options = {
+      allErrors: false,
+      ownProperties: true,
+      strict: false,
+      strictNumbers: false,
+      code: { regExp: re2RegExp },
+    };
+    const ajv =
+      draft === 'draft-04'
+        ? new AjvDraft04(options)
+        : draft === 'draft-2019-09'
+          ? new Ajv2019(options)
+          : draft === 'draft-2020-12'
+            ? new Ajv2020(options)
+            : new Ajv(options);
     if (draft === 'draft-06') ajv.addMetaSchema(draft6MetaSchema as AnySchemaObject);
     addFormats(ajv);
     ajv.addKeyword({
@@ -845,23 +1009,43 @@ export function compileJsonSchemaValidator(
         return exactRulesValid(rules, candidate, raw);
       },
     });
-    const aliases = resolvedReferenceAliases(schema, references, draft);
+    const documents = referenceDocuments(schema, references, draft);
     const rootId = schemaIdentifier(schema, draft);
-    for (const [name, referencedSchema] of aliases) {
-      if (name === rootId) {
-        if (canonicalJson(referencedSchema) === canonicalJson(schema)) continue;
+    const registered = new Map<JsonSchemaDocument, string>();
+    for (const [name, document] of documents.aliases) {
+      if (document === documents.root) continue;
+      const canonical = registered.get(document);
+      if (canonical) {
+        if (name !== canonical) ajv.addSchema({ $ref: canonical }, name);
+        continue;
+      }
+      let identifier = document.id ?? name;
+      try {
+        identifier = new URL(identifier, rootId).href.replace(/#$/u, '');
+      } catch {
+        // Relative identifiers are valid when the root has no absolute identifier.
+      }
+      if (identifier === rootId) {
+        if (canonicalJson(document.schema) === canonicalJson(schema)) continue;
         throw new TableflowError(
           'SCHEMA_REGISTRY_INVALID',
           `Schema Registry reference '${name}' conflicts with the root JSON Schema identifier`,
         );
       }
-      ajv.addSchema(validationSchema(referencedSchema, draft, rulesById) as AnySchema, name);
+      let compiledDocument = validationSchema(document.schema, draft, rulesById) as AnySchema;
+      if (document.id && typeof compiledDocument === 'object' && compiledDocument !== null) {
+        compiledDocument = { ...compiledDocument, [draft === 'draft-04' ? 'id' : '$id']: identifier };
+      }
+      ajv.addSchema(compiledDocument, identifier);
+      registered.set(document, identifier);
+      if (name !== identifier) ajv.addSchema({ $ref: identifier }, name);
     }
     validate = ajv.compile(validationSchema(schema, draft, rulesById) as AnySchema);
   } catch (cause) {
-    const missingRef = typeof cause === 'object' && cause !== null
-      ? (cause as Record<string, unknown>)['missingRef']
-      : undefined;
+    const missingRef =
+      typeof cause === 'object' && cause !== null
+        ? (cause as Record<string, unknown>)['missingRef']
+        : undefined;
     if (typeof missingRef === 'string') {
       throw new TableflowError(
         'SCHEMA_UNSUPPORTED',
@@ -888,17 +1072,14 @@ export function compileJsonSchemaValidator(
     const error = validate.errors?.[0];
     const path = error?.instancePath || '/';
     const detail = error?.message ?? 'does not satisfy the schema';
-    throw new TableflowError(
-      'KAFKA_RECORD_INVALID',
-      `Kafka JSON at '${path}' ${detail}`,
-    );
+    throw new TableflowError('KAFKA_RECORD_INVALID', `Kafka JSON at '${path}' ${detail}`);
   };
 }
 
 function connectParameters(schema: Record<string, unknown>): Record<string, unknown> {
   const parameters = schema['connect.parameters'];
   return typeof parameters === 'object' && parameters !== null && !Array.isArray(parameters)
-    ? parameters as Record<string, unknown>
+    ? (parameters as Record<string, unknown>)
     : {};
 }
 
@@ -922,12 +1103,23 @@ function jsonType(input: unknown): JsonType {
     );
   }
   if (schema['$ref'] !== undefined) {
-    throw new TableflowError('SCHEMA_UNSUPPORTED', 'JSON Schema references are not supported in this materializer slice');
+    throw new TableflowError(
+      'SCHEMA_UNSUPPORTED',
+      'JSON Schema references are not supported in this materializer slice',
+    );
   }
-  if (schema['oneOf'] !== undefined || schema['anyOf'] !== undefined ||
-    schema['allOf'] !== undefined || schema['if'] !== undefined ||
-    schema['then'] !== undefined || schema['else'] !== undefined) {
-    throw new TableflowError('SCHEMA_UNSUPPORTED', 'Conditional and multi-branch JSON schemas are not supported');
+  if (
+    schema['oneOf'] !== undefined ||
+    schema['anyOf'] !== undefined ||
+    schema['allOf'] !== undefined ||
+    schema['if'] !== undefined ||
+    schema['then'] !== undefined ||
+    schema['else'] !== undefined
+  ) {
+    throw new TableflowError(
+      'SCHEMA_UNSUPPORTED',
+      'Conditional and multi-branch JSON schemas are not supported',
+    );
   }
 
   let type = schema['type'];
@@ -936,7 +1128,10 @@ function jsonType(input: unknown): JsonType {
     const branches = type.filter((branch) => branch !== 'null');
     nullable ||= branches.length !== type.length;
     if (branches.length !== 1) {
-      throw new TableflowError('SCHEMA_UNSUPPORTED', 'JSON type unions must have one data type and may include null');
+      throw new TableflowError(
+        'SCHEMA_UNSUPPORTED',
+        'JSON type unions must have one data type and may include null',
+      );
     }
     type = branches[0];
   }
@@ -946,8 +1141,7 @@ function jsonType(input: unknown): JsonType {
   const title = typeof schema['title'] === 'string' ? schema['title'] : '';
   const format = typeof schema['format'] === 'string' ? schema['format'] : '';
   const parameters = connectParameters(schema);
-  if (title.endsWith('.Date') ||
-    (format === 'date' && (type === undefined || type === 'string'))) {
+  if (title.endsWith('.Date') || (format === 'date' && (type === undefined || type === 'string'))) {
     return { type: 'date', nullable };
   }
   if (title.endsWith('.Time') || schema['flink.type'] === 'time') {
@@ -957,13 +1151,18 @@ function jsonType(input: unknown): JsonType {
     }
     return { type: 'time', nullable };
   }
-  if (title.endsWith('.Timestamp') || schema['flink.type'] === 'timestamp' ||
-    (format === 'date-time' && (type === undefined || type === 'string'))) {
+  if (
+    title.endsWith('.Timestamp') ||
+    schema['flink.type'] === 'timestamp' ||
+    (format === 'date-time' && (type === undefined || type === 'string'))
+  ) {
     if (title.endsWith('.Timestamp') || schema['flink.type'] === 'timestamp') {
       const precision = schema['flink.precision'] ?? 3;
-      if (!Number.isSafeInteger(precision) ||
-        (precision as number) < 0 || (precision as number) > 6) {
-        throw new TableflowError('SCHEMA_UNSUPPORTED', 'JSON timestamp precision must be an integer from 0 to 6');
+      if (!Number.isSafeInteger(precision) || (precision as number) < 0 || (precision as number) > 6) {
+        throw new TableflowError(
+          'SCHEMA_UNSUPPORTED',
+          'JSON timestamp precision must be an integer from 0 to 6',
+        );
       }
     }
     return { type: schema['flink.type'] === 'timestamp' ? 'timestamp' : 'timestamptz', nullable };
@@ -971,8 +1170,14 @@ function jsonType(input: unknown): JsonType {
   if (title.endsWith('.Decimal')) {
     const precision = Number(parameters['precision'] ?? 38);
     const scale = Number(parameters['scale'] ?? 0);
-    if (!Number.isInteger(precision) || precision < 1 || precision > 38 ||
-      !Number.isInteger(scale) || scale < 0 || scale > precision) {
+    if (
+      !Number.isInteger(precision) ||
+      precision < 1 ||
+      precision > 38 ||
+      !Number.isInteger(scale) ||
+      scale < 0 ||
+      scale > precision
+    ) {
       throw new TableflowError('SCHEMA_UNSUPPORTED', 'JSON decimal precision and scale must fit Iceberg');
     }
     return { type: `decimal(${precision},${scale})`, nullable };
@@ -985,9 +1190,11 @@ function jsonType(input: unknown): JsonType {
   if (connectType === 'float64') return { type: 'double', nullable };
   if (connectType === 'bytes') return { type: 'binary', nullable };
 
-  if (type === undefined && Array.isArray(schema['enum']) && schema['enum'].every(
-    (value) => typeof value === 'string',
-  )) {
+  if (
+    type === undefined &&
+    Array.isArray(schema['enum']) &&
+    schema['enum'].every((value) => typeof value === 'string')
+  ) {
     return { type: 'string', nullable };
   }
   switch (type) {
@@ -1012,7 +1219,10 @@ function jsonType(input: unknown): JsonType {
       }
       const additional = schema['additionalProperties'];
       if (additional === undefined || additional === false || additional === true) {
-        throw new TableflowError('SCHEMA_UNSUPPORTED', 'JSON object schemas need properties or a typed additionalProperties value');
+        throw new TableflowError(
+          'SCHEMA_UNSUPPORTED',
+          'JSON object schemas need properties or a typed additionalProperties value',
+        );
       }
       const value = jsonType(additional);
       return {
@@ -1036,9 +1246,11 @@ export function jsonSchemaFieldDefinitions(input: unknown): FieldDefinition[] {
     }
   }
   const properties = object(schema['properties'], 'JSON Schema properties');
-  const required = new Set(Array.isArray(schema['required'])
-    ? schema['required'].filter((name): name is string => typeof name === 'string')
-    : []);
+  const required = new Set(
+    Array.isArray(schema['required'])
+      ? schema['required'].filter((name): name is string => typeof name === 'string')
+      : [],
+  );
   const names = Object.keys(properties).sort((left, right) => {
     const leftIndex = Number(object(properties[left], `Property ${left}`)['connect.index'] ?? Infinity);
     const rightIndex = Number(object(properties[right], `Property ${right}`)['connect.index'] ?? Infinity);
@@ -1067,15 +1279,16 @@ function epochDay(value: string): number {
   const date = new Date(0);
   date.setUTCHours(0, 0, 0, 0);
   date.setUTCFullYear(year, month - 1, day);
-  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 ||
-    date.getUTCDate() !== day) {
+  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) {
     throw new TableflowError('KAFKA_RECORD_INVALID', 'JSON date value is invalid');
   }
   return Math.trunc(date.getTime() / 86_400_000);
 }
 
 function epochMicros(value: string): bigint {
-  const match = /^(\d{4}-\d{2}-\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?([Zz]|[+-]\d{2}:\d{2})$/u.exec(value);
+  const match = /^(\d{4}-\d{2}-\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?([Zz]|[+-]\d{2}:\d{2})$/u.exec(
+    value,
+  );
   if (!match) {
     throw new TableflowError('KAFKA_RECORD_INVALID', 'JSON date-time value is invalid');
   }
@@ -1105,8 +1318,12 @@ function epochMicros(value: string): bigint {
   }
   const days = BigInt(epochDay(match[1]!));
   const fractionalMicros = BigInt(fraction.slice(0, 6).padEnd(6, '0'));
-  const localMicros = days * 86_400_000_000n + BigInt(hour) * 3_600_000_000n +
-    BigInt(minute) * 60_000_000n + BigInt(second) * 1_000_000n + fractionalMicros;
+  const localMicros =
+    days * 86_400_000_000n +
+    BigInt(hour) * 3_600_000_000n +
+    BigInt(minute) * 60_000_000n +
+    BigInt(second) * 1_000_000n +
+    fractionalMicros;
   return localMicros - BigInt(offsetMinutes) * 60_000_000n;
 }
 
@@ -1130,21 +1347,23 @@ export function normalizeJsonValue(value: unknown, input: unknown): unknown {
     }
     value = integer;
   }
-  const integerRange: readonly [bigint, bigint] | undefined = connectType === 'int8'
-    ? [-128n, 127n]
-    : connectType === 'int16'
-      ? [-32_768n, 32_767n]
-      : connectType === 'int32'
-        ? [-(1n << 31n), (1n << 31n) - 1n]
-        : undefined;
-  if (integerRange) {
-    const integer = typeof value === 'bigint'
-      ? value
-      : value instanceof LosslessJsonNumber
-        ? exactInteger(value.text)
-        : typeof value === 'number' && Number.isSafeInteger(value)
-          ? BigInt(value)
+  const integerRange: readonly [bigint, bigint] | undefined =
+    connectType === 'int8'
+      ? [-128n, 127n]
+      : connectType === 'int16'
+        ? [-32_768n, 32_767n]
+        : connectType === 'int32'
+          ? [-(1n << 31n), (1n << 31n) - 1n]
           : undefined;
+  if (integerRange) {
+    const integer =
+      typeof value === 'bigint'
+        ? value
+        : value instanceof LosslessJsonNumber
+          ? exactInteger(value.text)
+          : typeof value === 'number' && Number.isSafeInteger(value)
+            ? BigInt(value)
+            : undefined;
     if (integer === undefined || integer < integerRange[0] || integer > integerRange[1]) {
       throw new TableflowError(
         'KAFKA_RECORD_INVALID',
@@ -1159,18 +1378,20 @@ export function normalizeJsonValue(value: unknown, input: unknown): unknown {
       try {
         return decimalStringFromNumber(value.text);
       } catch (cause) {
-        throw new TableflowError('KAFKA_RECORD_INVALID', 'JSON decimal value cannot be represented exactly', { cause });
+        throw new TableflowError('KAFKA_RECORD_INVALID', 'JSON decimal value cannot be represented exactly', {
+          cause,
+        });
       }
     }
-    if (typeof value === 'number' || typeof value === 'bigint' ||
-      (typeof value === 'string' && /^-?\d+(\.\d+)?$/u.test(value))) {
+    if (
+      typeof value === 'number' ||
+      typeof value === 'bigint' ||
+      (typeof value === 'string' && /^-?\d+(\.\d+)?$/u.test(value))
+    ) {
       return String(value);
     }
-    const bytes = typeof value === 'string'
-      ? decodeBase64(value)
-      : value instanceof Uint8Array
-        ? value
-        : undefined;
+    const bytes =
+      typeof value === 'string' ? decodeBase64(value) : value instanceof Uint8Array ? value : undefined;
     if (!bytes) {
       throw new TableflowError('KAFKA_RECORD_INVALID', 'JSON decimal value must be numeric or encoded bytes');
     }
@@ -1201,16 +1422,21 @@ export function normalizeJsonValue(value: unknown, input: unknown): unknown {
   }
   const precision = Number(schema['flink.precision'] ?? 3);
   const timestampMultiplier = precision <= 3 ? 1_000n : 1n;
-  if ((title.endsWith('.Time') || title.endsWith('.Timestamp') ||
-    schema['flink.type'] === 'time' || schema['flink.type'] === 'timestamp') &&
-    (typeof value === 'number' || typeof value === 'bigint' || value instanceof LosslessJsonNumber)) {
-    const integer = typeof value === 'bigint'
-      ? value
-      : value instanceof LosslessJsonNumber
-        ? exactInteger(value.text)
-        : Number.isSafeInteger(value)
-          ? BigInt(value)
-          : undefined;
+  if (
+    (title.endsWith('.Time') ||
+      title.endsWith('.Timestamp') ||
+      schema['flink.type'] === 'time' ||
+      schema['flink.type'] === 'timestamp') &&
+    (typeof value === 'number' || typeof value === 'bigint' || value instanceof LosslessJsonNumber)
+  ) {
+    const integer =
+      typeof value === 'bigint'
+        ? value
+        : value instanceof LosslessJsonNumber
+          ? exactInteger(value.text)
+          : Number.isSafeInteger(value)
+            ? BigInt(value)
+            : undefined;
     if (integer === undefined) {
       throw new TableflowError('KAFKA_RECORD_INVALID', 'JSON timestamp value must be an integer');
     }
@@ -1220,7 +1446,10 @@ export function normalizeJsonValue(value: unknown, input: unknown): unknown {
     const number = typeof value === 'bigint' ? Number(value) : Number(value.text);
     const nonZero = typeof value === 'bigint' ? value !== 0n : /[1-9]/u.test(value.text);
     if (!Number.isFinite(number) || (number === 0 && nonZero)) {
-      throw new TableflowError('KAFKA_RECORD_INVALID', 'JSON number is outside the finite Iceberg double range');
+      throw new TableflowError(
+        'KAFKA_RECORD_INVALID',
+        'JSON number is outside the finite Iceberg double range',
+      );
     }
     try {
       const original = typeof value === 'bigint' ? value.toString() : decimalStringFromNumber(value.text);
@@ -1248,7 +1477,7 @@ export function normalizeJsonValue(value: unknown, input: unknown): unknown {
       const unrepresented = Object.keys(row).find((name) => !declared.has(name));
       if (unrepresented !== undefined) {
         throw new TableflowError(
-          'SCHEMA_UNSUPPORTED',
+          'KAFKA_RECORD_INVALID',
           `JSON object property '${unrepresented}' has no mapped Iceberg field`,
         );
       }
@@ -1260,8 +1489,9 @@ export function normalizeJsonValue(value: unknown, input: unknown): unknown {
     }
     const additional = schema['additionalProperties'];
     if (additional && typeof additional === 'object' && !Array.isArray(additional)) {
-      return Object.fromEntries(Object.entries(row).map(([name, item]) =>
-        [name, normalizeJsonValue(item, additional)]));
+      return Object.fromEntries(
+        Object.entries(row).map(([name, item]) => [name, normalizeJsonValue(item, additional)]),
+      );
     }
   }
   if (type === 'array' && Array.isArray(value)) {
@@ -1303,9 +1533,7 @@ function evolutionType(input: unknown): unknown {
         const childType = evolutionType(child);
         const childNullable = Array.isArray(childType) && childType.includes('null');
         const optional = !required.has(name) || childNullable || child['nullable'] === true;
-        const normalizedType = childNullable
-          ? childType.find((branch) => branch !== 'null')
-          : childType;
+        const normalizedType = childNullable ? childType.find((branch) => branch !== 'null') : childType;
         return {
           name,
           type: optional ? ['null', normalizedType] : normalizedType,
@@ -1323,9 +1551,10 @@ function evolutionType(input: unknown): unknown {
 
 export function jsonSchemaForEvolution(schema: Record<string, unknown>): Record<string, unknown> {
   const normalized = evolutionType(schema);
-  const root = typeof normalized === 'object' && normalized !== null
-    ? normalized as Record<string, unknown>
-    : undefined;
+  const root =
+    typeof normalized === 'object' && normalized !== null
+      ? (normalized as Record<string, unknown>)
+      : undefined;
   if (root?.['type'] !== 'record') {
     throw new TableflowError('SCHEMA_UNSUPPORTED', 'JSON value schema root must be an object');
   }

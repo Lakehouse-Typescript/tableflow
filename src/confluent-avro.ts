@@ -1,8 +1,28 @@
 import { Buffer } from 'node:buffer';
-import { randomBytes } from 'node:crypto';
-import { readAvro } from 'avro-type';
+import { createRequire } from 'node:module';
+import { dirname, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import type { SchemaLookupResponse } from './schema-registry-client.js';
 import { TableflowError } from './errors.js';
+
+interface AvroDatumDecoder {
+  fromBuffer(bytes: Uint8Array): unknown;
+}
+
+interface CompiledAvroSchema {
+  schema: Record<string, unknown>;
+  decoder: AvroDatumDecoder;
+}
+
+type AvroCompiler = (schema: unknown) => AvroDatumDecoder;
+
+const requireModule = createRequire(import.meta.url);
+const avroTypeEntry = requireModule.resolve('avro-type');
+const avroTypeModule = (await import(
+  pathToFileURL(resolve(dirname(avroTypeEntry), 'avro/type.js')).href
+)) as { compile: AvroCompiler };
+const compiledSchemas = new Map<string, CompiledAvroSchema>();
+const MAX_COMPILED_SCHEMAS = 256;
 
 export interface DecodedConfluentAvro {
   schemaId: number | undefined;
@@ -11,45 +31,35 @@ export interface DecodedConfluentAvro {
   value: unknown;
 }
 
-function encodeLong(value: number): Buffer {
-  let remaining = BigInt(value);
-  let encoded = (remaining << 1n) ^ (remaining >> 63n);
-  const bytes: number[] = [];
-  while ((encoded & ~0x7fn) !== 0n) {
-    bytes.push(Number((encoded & 0x7fn) | 0x80n));
-    encoded >>= 7n;
+function compiledSchema(schemaText: string): CompiledAvroSchema {
+  const cached = compiledSchemas.get(schemaText);
+  if (cached) return cached;
+  let schema: unknown;
+  try {
+    schema = JSON.parse(schemaText) as unknown;
+  } catch (cause) {
+    throw new TableflowError('SCHEMA_REGISTRY_INVALID', 'Registry returned invalid Avro schema JSON', {
+      cause,
+    });
   }
-  bytes.push(Number(encoded));
-  return Buffer.from(bytes);
-}
-
-function encodeBytes(value: string | Uint8Array): Buffer {
-  const bytes = typeof value === 'string' ? Buffer.from(value, 'utf8') : Buffer.from(value);
-  return Buffer.concat([encodeLong(bytes.length), bytes]);
-}
-
-function wrapDatum(schemaText: string, datum: Uint8Array): Buffer {
-  const sync = randomBytes(16);
-  const metadata = Buffer.concat([
-    encodeLong(2),
-    encodeBytes('avro.schema'),
-    encodeBytes(schemaText),
-    encodeBytes('avro.codec'),
-    encodeBytes('null'),
-    encodeLong(0),
-  ]);
-  const block = Buffer.concat([
-    encodeLong(1),
-    encodeLong(datum.byteLength),
-    Buffer.from(datum.buffer, datum.byteOffset, datum.byteLength),
-    sync,
-  ]);
-  return Buffer.concat([
-    Buffer.from([0x4f, 0x62, 0x6a, 0x01]),
-    metadata,
-    sync,
-    block,
-  ]);
+  if (typeof schema !== 'object' || schema === null || Array.isArray(schema)) {
+    throw new TableflowError('SCHEMA_UNSUPPORTED', 'Avro root schema must be a record');
+  }
+  let decoder: AvroDatumDecoder;
+  try {
+    decoder = avroTypeModule.compile(schema);
+  } catch (cause) {
+    throw new TableflowError('SCHEMA_REGISTRY_INVALID', 'Schema Registry returned an invalid Avro schema', {
+      cause,
+    });
+  }
+  const compiled = { schema: schema as Record<string, unknown>, decoder };
+  if (compiledSchemas.size >= MAX_COMPILED_SCHEMAS) {
+    const first = compiledSchemas.keys().next();
+    if (!first.done) compiledSchemas.delete(first.value);
+  }
+  compiledSchemas.set(schemaText, compiled);
+  return compiled;
 }
 
 export function confluentSchemaId(input: Uint8Array): number {
@@ -79,27 +89,11 @@ export function decodeConfluentAvro(
       `Schema Registry format ${schemaType} is outside this materializer slice`,
     );
   }
-  let schema: unknown;
-  try {
-    schema = JSON.parse(schemaResponse.schema);
-  } catch (cause) {
-    throw new TableflowError('SCHEMA_REGISTRY_INVALID', 'Registry returned invalid Avro schema JSON', { cause });
-  }
-  if (typeof schema !== 'object' || schema === null || Array.isArray(schema)) {
-    throw new TableflowError('SCHEMA_UNSUPPORTED', 'Avro root schema must be a record');
-  }
+  const compiled = compiledSchema(schemaResponse.schema);
   const datum = framed ? input.subarray(5) : input;
   let value: unknown;
   try {
-    const records = readAvro(wrapDatum(schemaResponse.schema, datum)).records[Symbol.iterator]();
-    const first = records.next();
-    if (first.done) {
-      throw new TableflowError('KAFKA_RECORD_INVALID', 'Avro datum did not contain a record');
-    }
-    if (!records.next().done) {
-      throw new TableflowError('KAFKA_RECORD_INVALID', 'Avro datum contains more than one record');
-    }
-    value = first.value;
+    value = compiled.decoder.fromBuffer(datum);
   } catch (cause) {
     if (cause instanceof TableflowError) throw cause;
     throw new TableflowError('KAFKA_RECORD_INVALID', 'Avro datum is invalid', { cause });
@@ -107,7 +101,7 @@ export function decodeConfluentAvro(
   return {
     schemaId: framed ? confluentSchemaId(input) : undefined,
     schemaText: schemaResponse.schema,
-    schema: schema as Record<string, unknown>,
+    schema: compiled.schema,
     value,
   };
 }

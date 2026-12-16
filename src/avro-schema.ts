@@ -33,16 +33,17 @@ interface AvroTypeContext {
   resolving: Set<string>;
 }
 
-function avroTypeName(schema: AvroObject, namespace: string): { fullName: string; namespace: string } | undefined {
+function avroTypeName(
+  schema: AvroObject,
+  namespace: string,
+): { fullName: string; namespace: string } | undefined {
   if (typeof schema.name !== 'string' || !schema.name) return undefined;
   const name = schema.name;
   if (name.includes('.')) {
     const separator = name.lastIndexOf('.');
     return { fullName: name, namespace: name.slice(0, separator) };
   }
-  const resolvedNamespace = typeof schema['namespace'] === 'string'
-    ? schema['namespace']
-    : namespace;
+  const resolvedNamespace = typeof schema['namespace'] === 'string' ? schema['namespace'] : namespace;
   return {
     fullName: resolvedNamespace ? `${resolvedNamespace}.${name}` : name,
     namespace: resolvedNamespace,
@@ -75,20 +76,35 @@ function effectiveLogicalType(schema: AvroObject): string | undefined {
   if (logicalType === 'date' && type === 'int') return logicalType;
   if (logicalType === 'time-millis' && type === 'int') return logicalType;
   if (logicalType === 'time-micros' && type === 'long') return logicalType;
-  if ((logicalType === 'timestamp-millis' || logicalType === 'timestamp-micros' ||
-    logicalType === 'local-timestamp-millis' || logicalType === 'local-timestamp-micros') &&
-    type === 'long') return logicalType;
-  if (logicalType === 'uuid' &&
-    (type === 'string' || (type === 'fixed' && schema.size === 16))) return logicalType;
+  if (
+    (logicalType === 'timestamp-millis' ||
+      logicalType === 'timestamp-micros' ||
+      logicalType === 'local-timestamp-millis' ||
+      logicalType === 'local-timestamp-micros') &&
+    type === 'long'
+  )
+    return logicalType;
+  if (logicalType === 'uuid' && (type === 'string' || (type === 'fixed' && schema.size === 16)))
+    return logicalType;
   if (logicalType === 'decimal' && (type === 'bytes' || type === 'fixed')) {
     const precision = schema.precision;
     const scale = schema.scale ?? 0;
-    if (typeof precision !== 'number' || !Number.isSafeInteger(precision) || precision <= 0 ||
-      typeof scale !== 'number' || !Number.isSafeInteger(scale) || scale < 0 || scale > precision) {
+    if (
+      typeof precision !== 'number' ||
+      !Number.isSafeInteger(precision) ||
+      precision <= 0 ||
+      typeof scale !== 'number' ||
+      !Number.isSafeInteger(scale) ||
+      scale < 0 ||
+      scale > precision
+    ) {
       return undefined;
     }
-    if (type === 'fixed' && (typeof schema.size !== 'number' ||
-      precision > fixedDecimalMaximumPrecision(schema.size))) return undefined;
+    if (
+      type === 'fixed' &&
+      (typeof schema.size !== 'number' || precision > fixedDecimalMaximumPrecision(schema.size))
+    )
+      return undefined;
     return logicalType;
   }
   return undefined;
@@ -155,18 +171,15 @@ function avroType(input: unknown, context: AvroTypeContext): TypeDefinition {
       case 'string':
       case 'bytes':
         return input === 'bytes' ? 'binary' : input;
-      default:
-        {
-          const fullName = input.includes('.') || !context.namespace
-            ? input
-            : `${context.namespace}.${input}`;
-          const named = context.namedTypes.get(fullName) ?? context.namedTypes.get(input);
-          if (named) return named;
-          if (context.resolving.has(fullName)) {
-            throw new TableflowError('SCHEMA_UNSUPPORTED', `Recursive Avro type '${input}' is unsupported`);
-          }
-          throw new TableflowError('SCHEMA_UNSUPPORTED', `Avro named type '${input}' has no definition`);
+      default: {
+        const fullName = input.includes('.') || !context.namespace ? input : `${context.namespace}.${input}`;
+        const named = context.namedTypes.get(fullName) ?? context.namedTypes.get(input);
+        if (named) return named;
+        if (context.resolving.has(fullName)) {
+          throw new TableflowError('SCHEMA_UNSUPPORTED', `Recursive Avro type '${input}' is unsupported`);
         }
+        throw new TableflowError('SCHEMA_UNSUPPORTED', `Avro named type '${input}' has no definition`);
+      }
     }
   }
   if (Array.isArray(input)) {
@@ -196,12 +209,19 @@ function avroType(input: unknown, context: AvroTypeContext): TypeDefinition {
     const precision = schema.precision;
     const scale = schema.scale ?? 0;
     if (typeof precision !== 'number' || typeof scale !== 'number' || precision > 38) {
-      throw new TableflowError('SCHEMA_UNSUPPORTED', 'Avro decimal precision cannot be represented by Iceberg');
+      throw new TableflowError(
+        'SCHEMA_UNSUPPORTED',
+        'Avro decimal precision cannot be represented by Iceberg',
+      );
     }
     return registerNamed(`decimal(${precision},${scale})`);
   }
-  if (type === 'long' && (schema.logicalType === 'time-nanos' ||
-    schema.logicalType === 'timestamp-nanos' || schema.logicalType === 'local-timestamp-nanos')) {
+  if (
+    type === 'long' &&
+    (schema.logicalType === 'time-nanos' ||
+      schema.logicalType === 'timestamp-nanos' ||
+      schema.logicalType === 'local-timestamp-nanos')
+  ) {
     throw new TableflowError(
       'SCHEMA_UNSUPPORTED',
       `Avro logical type '${String(schema.logicalType)}' cannot be represented without losing precision`,
@@ -210,7 +230,10 @@ function avroType(input: unknown, context: AvroTypeContext): TypeDefinition {
   switch (type) {
     case 'record': {
       if (name && context.resolving.has(name.fullName)) {
-        throw new TableflowError('SCHEMA_UNSUPPORTED', `Recursive Avro type '${name.fullName}' is unsupported`);
+        throw new TableflowError(
+          'SCHEMA_UNSUPPORTED',
+          `Recursive Avro type '${name.fullName}' is unsupported`,
+        );
       }
       if (name) context.resolving.add(name.fullName);
       const childContext = { ...context, namespace: name?.namespace ?? context.namespace };
@@ -234,8 +257,12 @@ function avroType(input: unknown, context: AvroTypeContext): TypeDefinition {
     case 'enum':
       return registerNamed('string');
     case 'fixed': {
-      if (typeof schema.size !== 'number' || !Number.isSafeInteger(schema.size) ||
-        schema.size <= 0 || schema.size > 0x7fff_ffff) {
+      if (
+        typeof schema.size !== 'number' ||
+        !Number.isSafeInteger(schema.size) ||
+        schema.size <= 0 ||
+        schema.size > 0x7fff_ffff
+      ) {
         throw new TableflowError('SCHEMA_UNSUPPORTED', 'Avro fixed type requires a positive size');
       }
       return registerNamed('binary');
@@ -284,16 +311,16 @@ export function icebergSchemaFromFields(
   for (const field of keyFields) fields.set(field.name, field);
   for (const field of valueFields) {
     const keyField = fields.get(field.name);
-    if (keyField && JSON.stringify(canonicalType(keyField.type)) !==
-      JSON.stringify(canonicalType(field.type))) {
+    if (
+      keyField &&
+      JSON.stringify(canonicalType(keyField.type)) !== JSON.stringify(canonicalType(field.type))
+    ) {
       throw new TableflowError(
         'SCHEMA_UNSUPPORTED',
         `Kafka key and value fields named '${field.name}' have incompatible types`,
       );
     }
-    fields.set(field.name, keyField
-      ? { ...field, required: keyField.required && field.required }
-      : field);
+    fields.set(field.name, keyField ? { ...field, required: keyField.required && field.required } : field);
   }
   if (includeRawKey) {
     if (fields.has('cflt_key')) {
@@ -324,9 +351,7 @@ function decimalString(bytes: Uint8Array, scale: number): string {
   if ((bytes[0]! & 0x80) !== 0) value -= 1n << BigInt(bytes.byteLength * 8);
   const negative = value < 0n;
   const digits = (negative ? -value : value).toString().padStart(scale + 1, '0');
-  const rendered = scale === 0
-    ? digits
-    : `${digits.slice(0, -scale)}.${digits.slice(-scale)}`;
+  const rendered = scale === 0 ? digits : `${digits.slice(0, -scale)}.${digits.slice(-scale)}`;
   return negative ? `-${rendered}` : rendered;
 }
 
@@ -335,11 +360,13 @@ function canonicalType(type: TypeDefinition): unknown {
   if (type.type === 'struct') {
     return {
       type: 'struct',
-      fields: type.fields.map((field) => ({
-        name: field.name,
-        required: field.required,
-        type: canonicalType(field.type),
-      })).sort((left, right) => left.name.localeCompare(right.name)),
+      fields: type.fields
+        .map((field) => ({
+          name: field.name,
+          required: field.required,
+          type: canonicalType(field.type),
+        }))
+        .sort((left, right) => left.name.localeCompare(right.name)),
     };
   }
   if (type.type === 'list') {
@@ -362,11 +389,7 @@ interface AvroNormalizationContext {
   namedSchemas: Map<string, AvroObject>;
 }
 
-function collectNamedSchemas(
-  input: unknown,
-  namespace: string,
-  namedSchemas: Map<string, AvroObject>,
-): void {
+function collectNamedSchemas(input: unknown, namespace: string, namedSchemas: Map<string, AvroObject>): void {
   if (Array.isArray(input)) {
     for (const branch of input) collectNamedSchemas(branch, namespace, namedSchemas);
     return;
@@ -374,9 +397,8 @@ function collectNamedSchemas(
   if (typeof input !== 'object' || input === null) return;
   const schema = input as AvroObject;
   const type = schema.type;
-  const name = type === 'record' || type === 'enum' || type === 'fixed'
-    ? avroTypeName(schema, namespace)
-    : undefined;
+  const name =
+    type === 'record' || type === 'enum' || type === 'fixed' ? avroTypeName(schema, namespace) : undefined;
   if (name) {
     namedSchemas.set(name.fullName, schema);
     namedSchemas.set(schema.name as string, schema);
@@ -394,22 +416,17 @@ function collectNamedSchemas(
   if (typeof type === 'object' && type !== null) collectNamedSchemas(type, childNamespace, namedSchemas);
 }
 
-function normalizeValue(
-  value: unknown,
-  input: unknown,
-  context: AvroNormalizationContext,
-): unknown {
+function normalizeValue(value: unknown, input: unknown, context: AvroNormalizationContext): unknown {
   if (value === null || value === undefined) return value ?? null;
   if (Array.isArray(input)) {
     const branch = input.find((item) => item !== 'null');
     return normalizeValue(value, branch, context);
   }
-  if (typeof input === 'string' && ![
-    'null', 'boolean', 'int', 'long', 'float', 'double', 'string', 'bytes',
-  ].includes(input)) {
-    const fullName = input.includes('.') || !context.namespace
-      ? input
-      : `${context.namespace}.${input}`;
+  if (
+    typeof input === 'string' &&
+    !['null', 'boolean', 'int', 'long', 'float', 'double', 'string', 'bytes'].includes(input)
+  ) {
+    const fullName = input.includes('.') || !context.namespace ? input : `${context.namespace}.${input}`;
     const named = context.namedSchemas.get(fullName) ?? context.namedSchemas.get(input);
     if (named) {
       const name = avroTypeName(named, context.namespace);
@@ -419,26 +436,30 @@ function normalizeValue(
       });
     }
   }
-  const schema = typeof input === 'object' && input !== null && !Array.isArray(input)
-    ? input as AvroObject
-    : undefined;
+  const schema =
+    typeof input === 'object' && input !== null && !Array.isArray(input) ? (input as AvroObject) : undefined;
   const type = schema?.type ?? input;
-  const name = schema && (type === 'record' || type === 'enum' || type === 'fixed')
-    ? avroTypeName(schema, context.namespace)
-    : undefined;
-  const childContext = name
-    ? { ...context, namespace: name.namespace }
-    : context;
+  const name =
+    schema && (type === 'record' || type === 'enum' || type === 'fixed')
+      ? avroTypeName(schema, context.namespace)
+      : undefined;
+  const childContext = name ? { ...context, namespace: name.namespace } : context;
   const logicalType = schema ? effectiveLogicalType(schema) : undefined;
   if (logicalType === 'decimal') {
     return decimalString(value as Uint8Array, Number(schema?.scale ?? 0));
   }
-  if (logicalType === 'timestamp-millis' || logicalType === 'local-timestamp-millis' ||
-    logicalType === 'time-millis') {
+  if (
+    logicalType === 'timestamp-millis' ||
+    logicalType === 'local-timestamp-millis' ||
+    logicalType === 'time-millis'
+  ) {
     return BigInt(value as number | bigint) * 1_000n;
   }
-  if (logicalType === 'timestamp-micros' || logicalType === 'local-timestamp-micros' ||
-    logicalType === 'time-micros') {
+  if (
+    logicalType === 'timestamp-micros' ||
+    logicalType === 'local-timestamp-micros' ||
+    logicalType === 'time-micros'
+  ) {
     return BigInt(value as number | bigint);
   }
   if (logicalType === 'uuid') {
@@ -469,8 +490,9 @@ function normalizeValue(
   }
   if (type === 'map' && schema && typeof value === 'object') {
     const entries = value instanceof Map ? [...value.entries()] : Object.entries(value);
-    return Object.fromEntries(entries.map(([key, item]) =>
-      [key, normalizeValue(item, schema.values, childContext)]));
+    return Object.fromEntries(
+      entries.map(([key, item]) => [key, normalizeValue(item, schema.values, childContext)]),
+    );
   }
   return value;
 }

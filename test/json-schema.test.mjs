@@ -6,6 +6,7 @@ import {
   normalizeJsonRecord,
   normalizeJsonValue,
 } from '../dist/json-schema.js';
+import { LosslessJsonNumber } from '../dist/json-number.js';
 
 test('maps JSON Schema records, ordered fields, logical types, Connect types, and maps', () => {
   const fields = jsonSchemaFieldDefinitions({
@@ -19,7 +20,10 @@ test('maps JSON Schema records, ordered fields, logical types, Connect types, an
       time: { title: 'org.apache.kafka.connect.data.Time', type: 'integer' },
       date: { format: 'date', type: 'string' },
       instant: { format: 'date-time', type: 'string' },
-      decimal: { title: 'org.apache.kafka.connect.data.Decimal', 'connect.parameters': { precision: '8', scale: '2' } },
+      decimal: {
+        title: 'org.apache.kafka.connect.data.Decimal',
+        'connect.parameters': { precision: '8', scale: '2' },
+      },
       enumeration: { enum: ['one', 'two'] },
       items: { type: 'array', items: { type: 'boolean', nullable: true } },
       attributes: { type: 'object', additionalProperties: { type: 'integer' } },
@@ -27,11 +31,15 @@ test('maps JSON Schema records, ordered fields, logical types, Connect types, an
       int64: { 'connect.type': 'int64' },
       float32: { 'connect.type': 'float32' },
       float64: { 'connect.type': 'float64' },
+      number: { type: 'number' },
       bytes: { 'connect.type': 'bytes' },
       timestamp: { 'flink.type': 'timestamp' },
     },
   });
-  assert.deepEqual(fields.slice(0, 4).map((field) => field.name), ['name', 'id', 'a', 'attributes']);
+  assert.deepEqual(
+    fields.slice(0, 4).map((field) => field.name),
+    ['name', 'id', 'a', 'attributes'],
+  );
   assert.equal(fields.find((field) => field.name === 'name').required, true);
   assert.equal(fields.find((field) => field.name === 'a').required, false);
   assert.equal(fields.find((field) => field.name === 'z').doc, 'last');
@@ -42,13 +50,19 @@ test('maps JSON Schema records, ordered fields, logical types, Connect types, an
   assert.equal(fields.find((field) => field.name === 'decimal').type, 'decimal(8,2)');
   assert.equal(fields.find((field) => field.name === 'enumeration').type, 'string');
   assert.deepEqual(fields.find((field) => field.name === 'items').type, {
-    type: 'list', element: 'boolean', elementRequired: false,
+    type: 'list',
+    element: 'boolean',
+    elementRequired: false,
   });
   assert.deepEqual(fields.find((field) => field.name === 'attributes').type, {
-    type: 'map', key: 'string', value: 'long', valueRequired: true,
+    type: 'map',
+    key: 'string',
+    value: 'long',
+    valueRequired: true,
   });
   assert.deepEqual(fields.find((field) => field.name === 'nested').type, {
-    type: 'struct', fields: [{ name: 'ok', type: 'boolean', required: false }],
+    type: 'struct',
+    fields: [{ name: 'ok', type: 'boolean', required: false }],
   });
   assert.equal(fields.find((field) => field.name === 'int64').type, 'long');
   assert.equal(fields.find((field) => field.name === 'float32').type, 'float');
@@ -63,8 +77,18 @@ test('rejects unsupported JSON Schema forms and invalid definitions', () => {
     [{ type: 'object', properties: { ref: { $ref: '#/definitions/X' } } }, /references are not supported/u],
     [{ type: 'object', properties: { branch: { oneOf: [{ type: 'string' }] } } }, /multi-branch/u],
     [{ type: 'object', properties: { union: { type: ['integer', 'string'] } } }, /unions must have one/u],
-    [{ type: 'object', properties: { decimal: { title: 'x.Decimal', 'connect.parameters': { precision: 40, scale: 1 } } } }, /precision and scale/u],
-    [{ type: 'object', properties: { map: { type: 'object', additionalProperties: true } } }, /need properties or a typed/u],
+    [{ type: 'object', properties: { tuple: { type: 'array', prefixItems: ['string'] } } }, /tuple arrays/u],
+    [
+      {
+        type: 'object',
+        properties: { decimal: { title: 'x.Decimal', 'connect.parameters': { precision: 40, scale: 1 } } },
+      },
+      /precision and scale/u,
+    ],
+    [
+      { type: 'object', properties: { map: { type: 'object', additionalProperties: true } } },
+      /need properties or a typed/u,
+    ],
     [{ type: 'object', properties: { nope: { type: 'null' } } }, /not supported/u],
   ];
   for (const [schema, message] of invalid) {
@@ -79,19 +103,39 @@ test('normalizes Connect decimals, bytes, timestamps, nested records, arrays, an
   assert.equal(normalizeJsonValue(Buffer.from([0x04, 0xd2]).toString('base64'), decimal), '12.34');
   assert.equal(normalizeJsonValue(Uint8Array.of(0xfb, 0x2e), decimal), '-12.34');
   assert.equal(normalizeJsonValue('AQ==', { 'connect.type': 'bytes' })[0], 1);
-  assert.equal(normalizeJsonValue('2024-01-01T00:00:00Z', { type: 'string', format: 'date-time' }), 1_704_067_200_000_000n);
+  assert.equal(
+    normalizeJsonValue('2024-01-01T00:00:00Z', { type: 'string', format: 'date-time' }),
+    1_704_067_200_000_000n,
+  );
   assert.equal(normalizeJsonValue(12, { title: 'connect.Time' }), 12_000n);
   assert.equal(normalizeJsonValue(12n, { 'flink.type': 'timestamp', 'flink.precision': 6 }), 12n);
   assert.equal(normalizeJsonValue(null, 'string'), null);
-  assert.deepEqual(normalizeJsonValue({ id: 1 }, {
-    type: 'object', properties: { id: 'integer', missing: { type: ['null', 'string'] } },
-  }), { id: 1, missing: null });
-  assert.deepEqual(normalizeJsonValue({ a: 1 }, {
-    type: 'object', additionalProperties: { type: 'integer' },
-  }), { a: 1 });
+  assert.deepEqual(
+    normalizeJsonValue(
+      { id: 1 },
+      {
+        type: 'object',
+        properties: { id: 'integer', missing: { type: ['null', 'string'] } },
+      },
+    ),
+    { id: 1, missing: null },
+  );
+  assert.deepEqual(
+    normalizeJsonValue(
+      { a: 1 },
+      {
+        type: 'object',
+        additionalProperties: { type: 'integer' },
+      },
+    ),
+    { a: 1 },
+  );
   assert.deepEqual(normalizeJsonValue([1, 2], { type: 'array', items: 'integer' }), [1, 2]);
   assert.throws(() => normalizeJsonValue({}, decimal), { code: 'KAFKA_RECORD_INVALID' });
-  assert.throws(() => normalizeJsonValue('not-date', { format: 'date-time' }), { code: 'KAFKA_RECORD_INVALID' });
+  assert.throws(() => normalizeJsonValue('not-date', { format: 'date-time' }), {
+    code: 'KAFKA_RECORD_INVALID',
+  });
+  assert.throws(() => normalizeJsonValue('not-a-date', { format: 'date' }), { code: 'KAFKA_RECORD_INVALID' });
   assert.throws(() => normalizeJsonRecord('no', { type: 'object' }), { code: 'KAFKA_RECORD_INVALID' });
 });
 
@@ -108,11 +152,263 @@ test('converts JSON Schema to the value Avro shape used for evolution', () => {
     },
   });
   assert.equal(schema.type, 'record');
-  assert.deepEqual(schema.fields.find((field) => field.name === 'id'), { name: 'id', type: 'integer' });
-  assert.deepEqual(schema.fields.find((field) => field.name === 'name'), {
-    name: 'name', type: ['null', 'string'], default: null,
-  });
+  assert.deepEqual(
+    schema.fields.find((field) => field.name === 'id'),
+    { name: 'id', type: 'integer' },
+  );
+  assert.deepEqual(
+    schema.fields.find((field) => field.name === 'name'),
+    {
+      name: 'name',
+      type: ['null', 'string'],
+      default: null,
+    },
+  );
   assert.equal(schema.fields.find((field) => field.name === 'tags').type[1].type, 'array');
   assert.equal(schema.fields.find((field) => field.name === 'values').type[1].type, 'map');
   assert.throws(() => jsonSchemaForEvolution({ type: 'string' }), { code: 'SCHEMA_UNSUPPORTED' });
+});
+
+test('maps Connect integer widths, date-time hints, and nullable logical types', () => {
+  const fields = jsonSchemaFieldDefinitions({
+    type: 'object',
+    required: ['small', 'time', 'timestamp', 'maybe'],
+    properties: {
+      small: { type: 'integer', 'connect.type': 'int8' },
+      medium: { type: 'integer', 'connect.type': 'int16' },
+      dateTitle: { title: 'connect.Date' },
+      time: { title: 'connect.Time' },
+      flinkTime: { 'flink.type': 'time', 'flink.precision': 0 },
+      timestamp: { title: 'connect.Timestamp', 'flink.precision': 6 },
+      maybe: { type: 'string', nullable: true },
+      stringEnum: { enum: ['x', 'y'] },
+      unspecified: { enum: ['x'], nullable: true },
+    },
+  });
+  assert.equal(fields.find((field) => field.name === 'small').type, 'int');
+  assert.equal(fields.find((field) => field.name === 'medium').type, 'int');
+  assert.equal(fields.find((field) => field.name === 'dateTitle').type, 'date');
+  assert.equal(fields.find((field) => field.name === 'time').type, 'time');
+  assert.equal(fields.find((field) => field.name === 'flinkTime').type, 'time');
+  assert.equal(fields.find((field) => field.name === 'timestamp').type, 'timestamptz');
+  assert.equal(fields.find((field) => field.name === 'maybe').required, false);
+  assert.equal(fields.find((field) => field.name === 'stringEnum').type, 'string');
+  assert.equal(fields.find((field) => field.name === 'unspecified').type, 'string');
+
+  for (const property of [
+    { title: 'connect.Time', 'flink.precision': -1 },
+    { title: 'connect.Time', 'flink.precision': 4 },
+    { title: 'connect.Timestamp', 'flink.precision': 7 },
+    { title: 'connect.Decimal', 'connect.parameters': { precision: 0 } },
+    { title: 'connect.Decimal', 'connect.parameters': { precision: 2, scale: 3 } },
+  ]) {
+    assert.throws(
+      () =>
+        jsonSchemaFieldDefinitions({
+          type: 'object',
+          properties: { value: property },
+        }),
+      { code: 'SCHEMA_UNSUPPORTED' },
+    );
+  }
+  for (const keyword of ['allOf', 'anyOf', 'oneOf', 'if', 'then', 'else']) {
+    assert.throws(
+      () =>
+        jsonSchemaFieldDefinitions({
+          type: 'object',
+          properties: {},
+          [keyword]: [],
+        }),
+      { code: 'SCHEMA_UNSUPPORTED' },
+    );
+  }
+});
+
+test('normalizes exact integers and Connect integer ranges', () => {
+  assert.equal(normalizeJsonValue(new LosslessJsonNumber('1.23e2'), 'integer'), 123n);
+  assert.throws(() => normalizeJsonValue(new LosslessJsonNumber('1.25'), 'integer'), {
+    code: 'KAFKA_RECORD_INVALID',
+  });
+  assert.equal(normalizeJsonValue(new LosslessJsonNumber('1e2'), { 'connect.type': 'int64' }), 100n);
+  assert.equal(normalizeJsonValue(-128, { 'connect.type': 'int8' }), -128n);
+  assert.equal(normalizeJsonValue(new LosslessJsonNumber('32767'), { 'connect.type': 'int16' }), 32767n);
+  assert.equal(normalizeJsonValue(2_147_483_647, { 'connect.type': 'int32' }), 2_147_483_647n);
+
+  for (const [value, schema] of [
+    [128, { 'connect.type': 'int8' }],
+    [-32769n, { 'connect.type': 'int16' }],
+    [new LosslessJsonNumber('1.5'), { 'connect.type': 'int32' }],
+    [Number.MAX_SAFE_INTEGER + 1, { 'connect.type': 'int8' }],
+  ]) {
+    assert.throws(() => normalizeJsonValue(value, schema), { code: 'KAFKA_RECORD_INVALID' });
+  }
+  assert.equal(normalizeJsonValue(null, 'string'), null);
+  assert.equal(normalizeJsonValue(undefined, 'string'), null);
+  assert.equal(normalizeJsonValue('x', { type: ['null', 'string', 'integer'] }), 'x');
+});
+
+test('normalizes signed Connect decimal bytes and rejects malformed values', () => {
+  const decimal = { title: 'connect.Decimal', 'connect.parameters': { scale: 2 } };
+  assert.equal(normalizeJsonValue(Uint8Array.of(0x7f), decimal), '1.27');
+  assert.equal(normalizeJsonValue(Uint8Array.of(0xff), decimal), '-0.01');
+  assert.equal(normalizeJsonValue(Uint8Array.of(0x80), decimal), '-1.28');
+  assert.equal(normalizeJsonValue(new Uint8Array(), decimal), '0.00');
+  assert.equal(normalizeJsonValue(new LosslessJsonNumber('1.2300'), decimal), '1.23');
+  assert.throws(() => normalizeJsonValue(new LosslessJsonNumber('1e1001'), decimal), {
+    code: 'KAFKA_RECORD_INVALID',
+  });
+  assert.throws(() => normalizeJsonValue({}, decimal), { code: 'KAFKA_RECORD_INVALID' });
+  assert.throws(() => normalizeJsonValue('%%%=', decimal), { code: 'KAFKA_RECORD_INVALID' });
+  assert.throws(() => normalizeJsonValue('Zh==', decimal), { code: 'KAFKA_RECORD_INVALID' });
+  assert.deepEqual([...normalizeJsonValue('AQ==', { 'connect.type': 'bytes' })], [1]);
+  assert.throws(() => normalizeJsonValue('invalid*', { 'connect.type': 'bytes' }), {
+    code: 'KAFKA_RECORD_INVALID',
+  });
+});
+
+test('validates calendar dates and normalizes timezone-aware timestamps', () => {
+  assert.equal(normalizeJsonValue('0000-01-01', { type: 'string', format: 'date' }), -719528);
+  assert.equal(normalizeJsonValue('2024-02-29', { format: 'date' }), 19_782);
+  assert.throws(() => normalizeJsonValue('2023-02-29', { format: 'date' }), {
+    code: 'KAFKA_RECORD_INVALID',
+  });
+  assert.throws(() => normalizeJsonValue('2024-13-01', { format: 'date' }), {
+    code: 'KAFKA_RECORD_INVALID',
+  });
+  assert.throws(() => normalizeJsonValue(2024, { format: 'date' }), { code: 'KAFKA_RECORD_INVALID' });
+
+  const dateTime = { type: 'string', format: 'date-time' };
+  assert.equal(normalizeJsonValue('1970-01-01T01:00:00+01:00', dateTime), 0n);
+  assert.equal(normalizeJsonValue('1970-01-01t00:00:00.123456000z', dateTime), 123_456n);
+  for (const value of [
+    'not-a-time',
+    '2024-01-01T24:00:00Z',
+    '2024-01-01T00:00:00+24:00',
+    '2024-01-01T00:00:00.0000001Z',
+  ]) {
+    assert.throws(() => normalizeJsonValue(value, dateTime), { code: 'KAFKA_RECORD_INVALID' });
+  }
+  assert.doesNotThrow(() => normalizeJsonValue('2024-01-01T00:00:00Z', { format: 'date-time' }));
+  assert.throws(() => normalizeJsonValue(1, dateTime), { code: 'KAFKA_RECORD_INVALID' });
+});
+
+test('normalizes Flink time values and guards Iceberg double precision', () => {
+  assert.equal(normalizeJsonValue(12, { title: 'connect.Time' }), 12_000n);
+  assert.equal(normalizeJsonValue(12n, { 'flink.type': 'timestamp', 'flink.precision': 6 }), 12n);
+  assert.equal(
+    normalizeJsonValue(new LosslessJsonNumber('12'), {
+      'flink.type': 'time',
+      'flink.precision': 3,
+    }),
+    12_000n,
+  );
+  assert.throws(() => normalizeJsonValue(new LosslessJsonNumber('1.5'), { title: 'connect.Time' }), {
+    code: 'KAFKA_RECORD_INVALID',
+  });
+  assert.throws(() => normalizeJsonValue(Number.MAX_SAFE_INTEGER + 1, { title: 'connect.Timestamp' }), {
+    code: 'KAFKA_RECORD_INVALID',
+  });
+
+  assert.equal(normalizeJsonValue(new LosslessJsonNumber('1.25'), 'number'), 1.25);
+  assert.throws(() => normalizeJsonValue(new LosslessJsonNumber('1e1001'), 'number'), {
+    code: 'KAFKA_RECORD_INVALID',
+  });
+  assert.throws(() => normalizeJsonValue(new LosslessJsonNumber('1e-1001'), 'number'), {
+    code: 'KAFKA_RECORD_INVALID',
+  });
+  assert.throws(() => normalizeJsonValue(new LosslessJsonNumber('0.123456789012345678'), 'number'), {
+    code: 'KAFKA_RECORD_INVALID',
+  });
+  assert.throws(() => normalizeJsonValue(10n ** 400n, 'number'), { code: 'KAFKA_RECORD_INVALID' });
+  const exponentOverflow = new LosslessJsonNumber(`0.${'0'.repeat(1000)}1e1001`);
+  assert.throws(() => normalizeJsonValue(exponentOverflow, 'number'), { code: 'KAFKA_RECORD_INVALID' });
+  assert.equal(normalizeJsonValue(new LosslessJsonNumber('2'), { type: ['null', 'integer'] }), 2n);
+});
+
+test('normalizes mapped objects, arrays, and maps without creating inherited fields', () => {
+  const schema = {
+    type: 'object',
+    properties: {
+      id: 'integer',
+      nested: { type: 'object', properties: { toString: 'string' } },
+      values: { type: 'array', items: { type: 'integer' } },
+      attributes: { type: 'object', additionalProperties: { type: 'integer' } },
+    },
+  };
+  const input = JSON.parse(
+    '{"id":1,"nested":{"toString":"safe"},"values":[2,3],"attributes":{"__proto__":4}}',
+  );
+  const output = normalizeJsonRecord(input, schema);
+  assert.deepEqual(output, {
+    id: 1,
+    nested: { toString: 'safe' },
+    values: [2, 3],
+    attributes: JSON.parse('{"__proto__":4}'),
+  });
+  assert.equal(Object.getPrototypeOf(output.attributes), Object.prototype);
+  assert.equal(Object.hasOwn(output.attributes, '__proto__'), true);
+  assert.throws(
+    () =>
+      normalizeJsonValue(
+        { unknown: true },
+        {
+          type: 'object',
+          properties: { known: 'string' },
+        },
+      ),
+    { code: 'KAFKA_RECORD_INVALID' },
+  );
+  assert.deepEqual(
+    normalizeJsonValue(
+      { k: new LosslessJsonNumber('3') },
+      {
+        type: 'object',
+        additionalProperties: { type: 'integer' },
+      },
+    ),
+    { k: 3n },
+  );
+  for (const value of [null, [], 3]) {
+    assert.throws(() => normalizeJsonRecord(value, { type: 'object' }), { code: 'KAFKA_RECORD_INVALID' });
+  }
+});
+
+test('converts nullable unions, nested records, arrays, maps, and root validation for evolution', () => {
+  const evolved = jsonSchemaForEvolution({
+    type: 'object',
+    properties: {
+      requiredNested: {
+        type: 'object',
+        required: ['count'],
+        properties: {
+          count: { type: 'integer' },
+          label: { type: 'string', nullable: true },
+        },
+      },
+      optionalMap: { type: 'object', additionalProperties: { type: 'integer' } },
+      optionalList: { type: 'array', items: { type: ['null', 'string'] } },
+      multiType: { type: ['integer', 'string'] },
+      explicitNullable: { type: 'string', nullable: true },
+    },
+  });
+  const fields = evolved.fields;
+  assert.deepEqual(fields.find((field) => field.name === 'requiredNested').type[1].fields[0], {
+    name: 'count',
+    type: 'integer',
+  });
+  assert.deepEqual(fields.find((field) => field.name === 'optionalMap').type[1], {
+    type: 'map',
+    values: 'integer',
+  });
+  assert.deepEqual(fields.find((field) => field.name === 'optionalList').type[1].items, ['null', 'string']);
+  assert.deepEqual(fields.find((field) => field.name === 'multiType').type[1], ['integer', 'string']);
+  assert.deepEqual(fields.find((field) => field.name === 'explicitNullable').type, ['null', 'string']);
+  assert.throws(
+    () =>
+      jsonSchemaForEvolution({
+        type: 'object',
+        properties: { value: 1 },
+      }),
+    { code: 'SCHEMA_UNSUPPORTED' },
+  );
 });

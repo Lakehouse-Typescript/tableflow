@@ -55,11 +55,17 @@ export function parseLosslessJson(text: string, options: LosslessJsonOptions = {
       const match = numberPattern.exec(text);
       if (match) {
         const token = match[0];
-        const integer = options.preserveNumberLexemes && /[.eE]/u.test(token)
-          ? undefined
-          : exactInteger(token);
-        if (integer !== undefined && (integer > BigInt(Number.MAX_SAFE_INTEGER) ||
-          integer < BigInt(Number.MIN_SAFE_INTEGER))) {
+        // A number cannot be an object member name. Replacing it with a
+        // quoted placeholder would otherwise turn invalid JSON into valid JSON.
+        let following = offset + token.length;
+        while (following < text.length && /[ \t\r\n]/u.test(text[following]!)) following += 1;
+        if (text[following] === ':') throw new SyntaxError('JSON object member names must be strings');
+        const integer =
+          options.preserveNumberLexemes && /[.eE]/u.test(token) ? undefined : exactInteger(token);
+        if (
+          integer !== undefined &&
+          (integer > BigInt(Number.MAX_SAFE_INTEGER) || integer < BigInt(Number.MIN_SAFE_INTEGER))
+        ) {
           const replacement = `${marker}${integerIndex}`;
           numbers.set(replacement, integer);
           output.push(text.slice(segmentStart, offset), JSON.stringify(replacement));
@@ -85,7 +91,7 @@ export function parseLosslessJson(text: string, options: LosslessJsonOptions = {
   }
   output.push(text.slice(segmentStart));
   const parsed = JSON.parse(output.join(''), (_key, value: unknown) =>
-    typeof value === 'string' ? numbers.get(value) ?? value : value,
+    typeof value === 'string' ? (numbers.get(value) ?? value) : value,
   ) as unknown;
   const pending = [parsed];
   while (pending.length > 0) {
@@ -113,7 +119,9 @@ export function decodeConfluentJson(
     try {
       schema = parseLosslessJson(schemaText, { preserveNumberLexemes: true });
     } catch (cause) {
-      throw new TableflowError('SCHEMA_REGISTRY_INVALID', 'Registry returned invalid JSON Schema text', { cause });
+      throw new TableflowError('SCHEMA_REGISTRY_INVALID', 'Registry returned invalid JSON Schema text', {
+        cause,
+      });
     }
   }
   if (typeof schema !== 'object' || schema === null || Array.isArray(schema)) {
