@@ -1,6 +1,6 @@
 {
   "name": "tableflow",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Materialize Kafka topics into Iceberg or Delta tables and manage Confluent Tableflow from TypeScript.",
   "repository": {
     "type": "git",
@@ -27,7 +27,7 @@
     "node": ">=22.15.0"
   },
   "bin": {
-    "tableflow": "./dist/cli.js"
+    "tableflow": "dist/cli.js"
   },
   "exports": {
     ".": {
@@ -44,10 +44,11 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "lint": "eslint src test eslint.config.mjs",
+    "check:package": "node scripts/check-package.mjs",
+    "lint": "eslint src test scripts eslint.config.mjs",
     "typecheck": "tsc -p tsconfig.test.json",
-    "format": "prettier --write src test eslint.config.mjs",
-    "format:check": "prettier --check src test eslint.config.mjs",
+    "format": "prettier --write src test scripts eslint.config.mjs",
+    "format:check": "prettier --check src test scripts eslint.config.mjs",
     "prepack": "npm run build",
     "test": "npm run build && npm run typecheck && node --test \"test/**/*.test.mjs\"",
     "test:integration:kafka": "npm run build && node --test test/kafka-materialization.integration.mjs",

@@ -35,7 +35,7 @@ jobs:
       - name: Run tests
         run: npm test
       - name: Check package archive
-        run: npm pack --dry-run
+        run: npm run check:package
 
   schema-registry-e2e:
     name: Schema Registry end-to-end

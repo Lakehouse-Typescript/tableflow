@@ -1,6 +1,10 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.2.1
+
+- Preserve the `tableflow` executable entry in npm packages and verify packed metadata in CI.
+
+## 0.2.0
 
 - Validate configuration keys and bound HTTP timeouts to the supported timer range.
 - Replay buffered records after rebalances and recover Delta offsets from restored versions.
