@@ -23,6 +23,8 @@ Pass `baseUrl` to use an API-compatible endpoint, `headers` for additional
 request headers, or `fetch` to provide a custom fetch implementation. Set a
 custom `baseUrl` to the API origin or root path, and pass request credentials
 through `apiKey`, `apiSecret`, and `headers`.
+Requests time out after 30 seconds by default. Set `timeoutMs` to change the
+limit, and `maxPages` to change the list-all limit of 1,000 pages.
 
 ## List regions and topics
 

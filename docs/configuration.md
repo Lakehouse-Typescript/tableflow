@@ -42,14 +42,15 @@ omitted, Tableflow uses the Kafka topic name.
 | `kafka.topic` | Yes | — | Topic that Tableflow reads. |
 | `kafka.groupId` | Yes | — | Consumer group used for this materialization. |
 | `kafka.autoOffsetReset` | No | `earliest` | Start at the beginning or at new records when the group has no committed offset and the table has no source checkpoint. |
-| `consumer` | No | Kafka client defaults, with `isolationLevel: read_committed` | Consumer options supported by [`kafka-platform`](https://github.com/iceberg-capybara/kafka-platform). Tableflow commits group offsets after table writes; keep `autoCommitIntervalMs` unset to preserve that ordering. Set `isolationLevel: read_uncommitted` to include records from open or aborted transactions. |
+| `consumer` | No | Kafka client defaults, with `isolationLevel: read_committed` | Consumer options supported by [`kafka-platform`](https://github.com/Lakehouse-Typescript/kafka-platform). Tableflow commits group offsets after table writes; keep `autoCommitIntervalMs` unset to preserve that ordering. Set `isolationLevel: read_uncommitted` to include records from open or aborted transactions. |
 
 The `kafka` object also accepts the Kafka client connection options, including
 TLS and SASL settings supported by `kafka-platform`.
 Tableflow reads the Kafka cluster ID at startup and records it with the source
 checkpoint, so the Kafka principal needs `DESCRIBE` access on the cluster.
 When a table checkpoint exists, Tableflow seeks to its saved partition offsets
-on each consumer assignment.
+on each consumer assignment. Configuration keys are checked at startup to catch
+spelling errors.
 
 ## Schema Registry and wire formats
 
@@ -60,6 +61,8 @@ authentication method for the registry.
 Schema Registry requests use a 10-second timeout and retry transient network,
 HTTP 429, and HTTP 5xx responses three times by default. Configure
 `schemaRegistry.timeoutMs` and `schemaRegistry.maxRetries` to tune those values.
+Request timeouts range from 1 to 2,147,483,647 ms. HTTP redirects are followed
+within the configured origin.
 The latest subject schema is shared within a poll batch. Set
 `schemaRegistry.latestSchemaCacheMs` to reuse it across batches; the default
 `0` checks the registry for each poll batch so new schemas take effect promptly.
@@ -79,6 +82,8 @@ Set `schemaSubjects.key` or `schemaSubjects.value` to use different subjects.
 Set a role to `CONFLUENT` when all records for that role use Confluent framing,
 or `RAW` when they contain schema data without a Confluent header. Supported
 Schema Registry schema types are Avro, JSON Schema, and Protobuf.
+In `AUTO`, a value beginning with byte `0x00` and at least five bytes is treated
+as framed. Set `wireFormat.value` to `RAW` for raw Avro values with that prefix.
 
 ## Iceberg output
 
@@ -96,6 +101,12 @@ enables the local adapter for development.
 | `table.recordFailureStrategy` | No | `FAIL` | Keep invalid Kafka records at the current checkpoint (`FAIL`) or skip them while recording their offsets (`SKIP`). |
 | `table.metadataColumnNamingScheme` | No | `PORTABLE` | Selects the source metadata column names. |
 | `table.allowUncheckpointedExistingTable` | No | `false` | Allow an existing table with no saved Tableflow checkpoint to begin from the configured Kafka group position. |
+| `table.batch.maxRecords` | No | No limit | Maximum records per table commit when batching is enabled. |
+| `table.batch.maxWaitMs` | No | `1000` | Maximum time to collect a batch when batching is enabled. |
+
+Set `table.batch` to collect records across polls, for example
+`{"maxRecords": 5000, "maxWaitMs": 2000}`. Without `table.batch`, each poll is
+committed separately.
 
 `SKIP` applies to invalid Kafka record payloads, keys, and required values. It
 persists skipped offsets with the rest of the batch, including an empty commit
@@ -137,7 +148,9 @@ example writes to a local directory:
 ```
 
 For object storage, construct `TableflowMaterializer` from TypeScript and pass
-a `WritableFileIO` adapter in `delta.fileIO`. A custom adapter can also be
+a `DeltaFileIO` adapter in `delta.fileIO`. Its `writeIfAbsent` must atomically
+create the complete object and return `false` when the destination exists.
+An optional `replace` method atomically updates the checkpoint hint. A custom adapter can also be
 passed through `catalog.fileIO` for Iceberg output.
 
 ## Credentials

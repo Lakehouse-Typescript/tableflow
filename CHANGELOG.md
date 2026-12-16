@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.0 (unreleased)
+
+- Validate configuration keys and bound HTTP timeouts to the supported timer range.
+- Replay buffered records after rebalances and recover Delta offsets from restored versions.
+- Bound Delta UPSERT files by key bucket and expire retained removal entries.
+- Resolve schema references by identifier and refresh cached versions when newer records arrive.
+- Report Delta checkpoint failures through the materializer observer.
+- Pin workflow actions and check formatting in CI.
+
+- Refresh source checkpoints across workers and rewind overlapping batches.
+- Batch polls by size or age and expose materializer events and metrics.
+- Write Delta checkpoints and preserve transaction and removal state.
+- Bound schema expansion and use a safe regular expression engine for validation.
+- Add retry handling, linting, type checks, and a release workflow.
+
 ## 0.1.0
 
 - Materialize Kafka topics into Iceberg and Delta tables using Avro, JSON Schema,

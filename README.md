@@ -1,6 +1,6 @@
 # Tableflow
 
-[![CI](https://github.com/iceberg-capybara/tableflow/actions/workflows/ci.yml/badge.svg)](https://github.com/iceberg-capybara/tableflow/actions/workflows/ci.yml)
+[![CI](https://github.com/Lakehouse-Typescript/tableflow/actions/workflows/ci.yml/badge.svg)](https://github.com/Lakehouse-Typescript/tableflow/actions/workflows/ci.yml)
 
 Tableflow reads records from Kafka and writes them to Iceberg or Delta tables.
 It uses Confluent Schema Registry to decode Avro, JSON Schema, and Protobuf
@@ -127,9 +127,28 @@ all methods, request cancellation, and error details.
 
 ## Guides
 
+- [Changelog](CHANGELOG.md)
 - [Configuration](docs/configuration.md): Kafka, Schema Registry, Iceberg, and
   Delta options and defaults.
 - [Materialization](docs/materialization.md): schema mapping, APPEND and UPSERT
   behavior, and restart checkpoints.
 - [Confluent Tableflow Cloud API](docs/cloud-api.md): client setup and resource
   management.
+- [Releasing](docs/releasing.md): package publication and release setup.
+
+## Development
+
+Run the standard checks with `npm test`, `npm run lint`, and
+`npm run format:check`.
+
+To exercise a local Kafka broker, Schema Registry, and Delta restart together,
+build Kafka Platform and point `SCHEMA_REGISTRY_CLI` at its
+`dist/schema-registry/bin/schema-registry.js` file. The integration test also
+uses OpenSSL to create a temporary controller certificate.
+
+```sh
+SCHEMA_REGISTRY_CLI=/path/to/kafka-platform/dist/schema-registry/bin/schema-registry.js npm run test:integration:kafka
+```
+
+Set `ICEBERG_CATALOG_CLI` to the built Iceberg Catalog CLI's `dist/cli.js`
+to include the Iceberg restart and schema evolution check.

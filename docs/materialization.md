@@ -44,9 +44,11 @@ null value and does not add a row.
 requires a Kafka key. A tombstone removes the row for that key and partition.
 When a batch contains several updates for the same key, Tableflow applies the
 latest record in that batch. Iceberg applies batch updates and tombstones in one
-table commit. Delta uses per-file Kafka partition statistics to skip files that
-cannot contain a partition being updated, and reads files when the statistics
-are inconclusive.
+table commit. Delta groups UPSERT output into bounded files by a stable key
+bucket. It uses bucket tags and file statistics to select files for updates,
+and streams matching files through the rewrite. Existing files are grouped as
+they are rewritten. Batch size and key distribution determine how many files
+a commit rewrites.
 
 Delta materialization checks the active protocol, table properties, and field
 metadata before each write. UPSERT honors the table's `delta.appendOnly`
@@ -68,19 +70,25 @@ Set `table.metadataColumnNamingScheme` to `DEFAULT` to use the `$$topic`,
 
 ## Checkpoints and restart
 
-For each polled batch, Tableflow writes table data and its per-partition source
-offsets before committing Kafka consumer offsets. Iceberg source offsets are
-stored in snapshot summaries. Delta source offsets are stored in commit
-metadata, a checkpointed table metadata property, and per-partition transaction
-actions. Iceberg table properties and Delta metadata record the Kafka cluster
-ID alongside the source topic. For earlier commits, recovery reads offsets from
-the matching JSON commit; the next Tableflow commit persists the complete
-offset state in table metadata. Retain the matching JSON commit through that
-transition.
+Tableflow writes table data and its per-partition source offsets before
+committing Kafka consumer offsets. By default, each poll produces a table
+commit. Set `table.batch` to collect records across polls by size or age.
+Iceberg stores source offsets in snapshot summaries. Delta stores them in
+per-partition transaction actions and commit metadata. Iceberg table properties
+and Delta metadata record the Kafka cluster ID alongside the source topic.
+For older Delta commits, recovery can read offsets from table metadata or the
+matching JSON commit. Retain the matching JSON commit until a newer checkpoint
+contains the transaction offsets.
 
 Delta materialization targets the classic V1-compatible protocol profile, with
-`timestampNtz` support. At startup, Delta loads complete V1 Parquet checkpoints
-and applies later JSON commits. Iceberg resumes from the active snapshot's
+`timestampNtz` support. It writes a V1 Parquet checkpoint every ten versions and
+loads complete checkpoints followed by later JSON commits. Checkpoint write
+failures are available through the `checkpoint_failed` observer event.
+Removed file entries are retained for `delta.deletedFileRetentionDuration`
+(seven days by default) and expire from new checkpoints after that period.
+Manage physical file and log cleanup with Delta maintenance tools, retaining
+the history needed by readers and restore operations. Data commits leave
+table metadata in place. Iceberg resumes from the active snapshot's
 source offset summary. Its table properties also record the source topic so an
 empty restored snapshot can resume from the beginning of available history.
 Iceberg maintenance workflows should retain the source offset summary on the
@@ -96,9 +104,15 @@ version remains the source of truth after a rollback or restart. Delta RESTORE
 uses the offsets saved with its target version. When a restored version has no
 source checkpoint, Tableflow reports the version so the offsets can be
 recovered before processing continues.
+Use `RESTORE TO VERSION AS OF` for automatic Delta checkpoint recovery.
+Timestamp restores also need a target version in the Delta commit history.
 
 Use one stable Kafka cluster and topic for each output table. An Iceberg table
 and Delta location keep their saved Kafka offsets paired with that source.
+Several workers can share the same Kafka consumer group and output table.
+Each worker refreshes the table checkpoint before writing and rewinds affected
+batches when a concurrent commit advances their offsets. Use the same group
+ID and source configuration on every worker.
 On first startup, a legacy checkpoint without a recorded cluster ID binds to
 the configured cluster; later cluster changes are detected before materializing
 more records.
@@ -107,9 +121,19 @@ partitions from the beginning of their available history.
 An empty output table with no saved checkpoint also starts from available
 history. Set `table.allowUncheckpointedExistingTable` to initialize an existing
 table from the configured Kafka group position when it has no saved Tableflow
-checkpoint.
+checkpoint. After the first commit establishes a checkpoint, you can turn this
+option off to require checkpoint recovery on future starts.
 
 `TableflowMaterializer.status` reports `starting`, `running`, `stopped`, or
 `failed`, plus record counts, tombstone counts, the output table, the latest
 commit time, skipped record details when `table.recordFailureStrategy` is
-`SKIP`, and an error message when a run fails.
+`SKIP`, and an error message and cause when a run fails. Transient failures
+retry with capped backoff until the worker is stopped. Pass an observer as the
+second constructor argument to receive events and counters:
+
+```ts
+const materializer = new TableflowMaterializer(config, {
+  onEvent: (event) => console.log(event),
+  onMetric: (metric) => console.log(metric),
+});
+```
