@@ -3,13 +3,18 @@
 [![CI](https://github.com/Lakehouse-Typescript/tableflow/actions/workflows/ci.yml/badge.svg)](https://github.com/Lakehouse-Typescript/tableflow/actions/workflows/ci.yml)
 
 Tableflow reads records from Kafka and writes them to Iceberg or Delta tables.
-It uses Confluent Schema Registry to decode Avro, JSON Schema, and Protobuf
-data. The package also includes a client for the Confluent Tableflow Cloud API.
+It supports inline JSON schemas and Confluent Schema Registry for Avro, JSON
+Schema, and Protobuf data. The package also includes a client for the Confluent
+Tableflow Cloud API.
+
+[Quick start](#install-and-start) · [Guides](#guides) · [Development](#development) · [License](LICENSE)
+
 
 ## Contents
 
 - [Install and start](#install-and-start)
 - [Use the TypeScript API](#use-the-typescript-api)
+- [Run the local pipeline](#run-the-local-pipeline)
 - [Manage Tableflow Cloud](#manage-tableflow-cloud)
 - [Guides](#guides)
 
@@ -59,6 +64,10 @@ materializer uses `APPEND` mode by default. See the
 [configuration guide](docs/configuration.md) for all options and a Delta
 example.
 
+For raw JSON, set `sourceSchemas.value` to an inline JSON Schema and omit
+`schemaRegistry`. The [schema guide](docs/configuration.md#json-schemas-and-schema-registry)
+also covers sample inference and mixed registry and inline sources.
+
 ## Use the TypeScript API
 
 The API gives your application control over configuration, shutdown, and
@@ -101,6 +110,18 @@ its state, source topic, output table, record counts, tombstone counts, and the
 time of the last committed batch. The CLI handles `SIGINT` and `SIGTERM` for
 you.
 
+## Run the local pipeline
+
+From a checkout, install dependencies with `npm ci`, then run
+`npm run example:iceberg`. The example starts Kafka and an Iceberg catalog,
+produces orders across three partitions, resumes from the table checkpoint,
+and checks the result with TypeScript and PyIceberg. It uses temporary storage
+and cleans up the services on exit.
+
+The example requires Node.js 22.15 or later, npm, OpenSSL, and Python 3 with
+`venv`. It installs the catalog and PyIceberg in temporary environments.
+See the [pipeline guide](docs/pipeline-example.md) for larger runs and options.
+
 ## Manage Tableflow Cloud
 
 Use `TableflowCloudClient` to list regions, manage topics, and manage catalog
@@ -141,14 +162,35 @@ all methods, request cancellation, and error details.
 Run the standard checks with `npm test`, `npm run lint`, and
 `npm run format:check`.
 
+Run `npm run test:dependencies` to build and test with the locked, minimum,
+and latest published dependencies in separate clean installs. To check one
+set, use `npm run test:dependencies -- latest`, `minimum`, or `locked`.
+The check uses the public npm registry and temporary directories.
+Temporary files are created under the home directory. Set `TABLEFLOW_TEST_TMPDIR`
+to choose another writable directory. The matrix uses the workspace Schema
+Registry command when available. Set `SCHEMA_REGISTRY_CLI` to choose another.
+
 To exercise a local Kafka broker, Schema Registry, and Delta restart together,
-build Kafka Platform and point `SCHEMA_REGISTRY_CLI` at its
-`dist/schema-registry/bin/schema-registry.js` file. The integration test also
-uses OpenSSL to create a temporary controller certificate.
+run the integration check. The locked Kafka Platform package supplies the
+registry command. OpenSSL creates a temporary controller certificate.
 
 ```sh
-SCHEMA_REGISTRY_CLI=/path/to/kafka-platform/dist/schema-registry/bin/schema-registry.js npm run test:integration:kafka
+npm run test:integration:kafka
 ```
 
-Set `ICEBERG_CATALOG_CLI` to the built Iceberg Catalog CLI's `dist/cli.js`
-to include the Iceberg restart and schema evolution check.
+Set `SCHEMA_REGISTRY_CLI` to use another registry command. The live registry
+check in `npm test` uses the installed command when available.
+
+Run `npm run test:integration:recovery` to exercise worker crashes, rebalances
+and schema changes. KafkaJS independently reads committed offsets. Set
+`KAFKA_BROKERS` to exercise an existing broker.
+
+Install Iceberg Catalog and set `ICEBERG_CATALOG_CLI` to its CLI to include
+the Iceberg restart and schema evolution check.
+
+```sh
+catalog_dir=$(mktemp -d)
+npm install --prefix "$catalog_dir" --no-save 'iceberg-catalog@>=0.6.1'
+ICEBERG_CATALOG_CLI="$catalog_dir/node_modules/iceberg-catalog/dist/cli.js" \
+  npm run test:integration:kafka
+```

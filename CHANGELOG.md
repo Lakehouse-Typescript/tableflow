@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- **Breaking TypeScript API change** TableflowMaterializerConfig now pairs Iceberg with `catalog` and Delta with `delta`. Configure Delta with `fileIO` or `allowLocalFileIO: true`.
+- Tableflow owns Kafka offset commits after table writes. Leave consumer auto-commit settings unset.
+- Decode Confluent frames locally and use the published Avro and Protobuf codecs.
+- Check registered schema transitions before applying supported table evolution.
+- Preserve Avro strings, map keys, and binary and floating-point values from Kafka byte views.
+- Reconcile Iceberg checkpoints during concurrent writes and recover Kafka group membership changes.
+- Compare Iceberg decimal types by precision and scale.
+- Validate Unicode and report Kafka coordinates for invalid records. Skip confirmed missing schema IDs in `SKIP` mode.
+- Collect ready UPSERT polls for up to 25 ms by default. Set `table.batch.maxWaitMs` to `0` for immediate commits.
+- Offer Iceberg merge-on-read UPSERTs through `table.icebergMergeOnRead`.
+
 ## 0.2.1
 
 - Preserve the `tableflow` executable entry in npm packages and verify packed metadata in CI.

@@ -1,8 +1,8 @@
 # Materialization
 
-Tableflow reads one Kafka topic, decodes its records with Schema Registry, and
-writes them to Iceberg or Delta. A table stores the decoded value fields, an
-encoded Kafka key, and source metadata.
+Tableflow reads one Kafka topic, decodes records with inline JSON schemas or
+Schema Registry, and writes them to Iceberg or Delta. A table stores the decoded
+value fields, an encoded Kafka key, and source metadata.
 
 ## Schema mapping
 
@@ -31,7 +31,9 @@ fields. New nullable top-level value fields with a null default are added
 automatically, and historical records fill those fields with null during an
 additive rollout. Tableflow checks each intervening subject version and evolves
 the table to the latest compatible schema before writing an older in-flight
-record. Existing Iceberg field IDs are preserved. Use
+record. Each observed version transition is checked against the registry's
+compatibility policy and Tableflow's table projection rules. Existing Iceberg
+field IDs are preserved. Use
 explicit schema transitions for key identity changes, nested type changes, and
 Protobuf field number changes.
 
@@ -49,6 +51,17 @@ bucket. It uses bucket tags and file statistics to select files for updates,
 and streams matching files through the rewrite. Existing files are grouped as
 they are rewritten. Batch size and key distribution determine how many files
 a commit rewrites.
+
+For Iceberg UPSERT, set `table.icebergMergeOnRead` to `true` to use
+merge-on-read on format version 2 or later. New tables use version 2 and
+existing tables receive the `write.merge.mode` property. This property also
+applies to other writers using the table. Merge-on-read keeps existing data
+files and records changes in delete files. Schedule compaction to keep reads
+efficient. Readers should support Iceberg position deletes.
+
+UPSERT collects ready polls for up to 25 ms by default. Use `table.batch` to
+group more polls into larger commits and choose the maximum wait. Larger
+batches reduce the number of rewrites for both Iceberg and Delta.
 
 Delta materialization checks the active protocol, table properties, and field
 metadata before each write. UPSERT honors the table's `delta.appendOnly`
@@ -71,8 +84,14 @@ Set `table.metadataColumnNamingScheme` to `DEFAULT` to use the `$$topic`,
 ## Checkpoints and restart
 
 Tableflow writes table data and its per-partition source offsets before
-committing Kafka consumer offsets. By default, each poll produces a table
-commit. Set `table.batch` to collect records across polls by size or age.
+committing Kafka consumer offsets. Polls are committed in batches within the
+record and estimated byte limits. UPSERT also collects ready polls for up to
+25 ms. Set `table.batch` to choose the size or age limits.
+`maxBufferedBytes` limits the estimated size of retained Kafka records to
+256 MiB by default. An oversized batch stops the materializer before its
+offsets are committed. Adjust consumer fetch and poll sizes or raise the limit
+to accommodate larger records. The Kafka client, decoding and table writers
+use additional memory beyond the buffered-record estimate.
 Iceberg stores source offsets in snapshot summaries. Delta stores them in
 per-partition transaction actions and commit metadata. Iceberg table properties
 and Delta metadata record the Kafka cluster ID alongside the source topic.
@@ -137,3 +156,26 @@ const materializer = new TableflowMaterializer(config, {
   onMetric: (metric) => console.log(metric),
 });
 ```
+
+When a batch waits five minutes for commit progress, Tableflow emits a
+`stalled` event, a `stalls` metric and a process warning. Retrying continues.
+The status exposes `stalledSince` until the next successful commit, which
+emits a `resumed` event. Set `stallTimeoutMs` to adjust the interval or use
+zero to disable reporting. Idle topics do not trigger the warning.
+
+Status counters and offsets are `bigint` values in the TypeScript API.
+`JSON.stringify(materializer.status)` and `materializer.status.toJSON()` return
+decimal strings for these values. The JSON form summarizes the last error cause
+as text. The original cause remains available on the status object.
+
+Iceberg stores the next Kafka offset for each partition in the same snapshot
+as the rows. A restart reads the active snapshot before seeking the consumer.
+When a commit response is lost, restarting reconciles against that snapshot.
+Concurrent workers use the same group and refresh the checkpoint before writing.
+After a rebalance, the table checkpoint preserves progress until a later Kafka
+offset commit catches up.
+Unknown commit and file-write results stop automatic retries. Review the
+checkpoint and storage state before restarting the worker.
+
+Use `getTableflowErrorCode` from `tableflow/errors` to read a typed
+materialization error code across package boundaries.

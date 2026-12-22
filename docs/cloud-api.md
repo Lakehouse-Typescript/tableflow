@@ -52,6 +52,8 @@ The list methods accept `pageSize`; single-page requests also accept
 `pageToken`. For a list-all request, `pageSize` sets the first page size and
 the client follows each API-supplied next link. Pass `{ signal }` as the final
 argument to cancel a request or list operation.
+List-all methods retain the original filters on each page and report a next
+link that changes them.
 
 ## Manage resources
 

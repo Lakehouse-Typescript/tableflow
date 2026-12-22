@@ -3,6 +3,10 @@
 The CLI reads a JSON configuration file. The TypeScript API accepts the same
 settings as a `TableflowMaterializerConfig` object.
 
+Each configuration selects one output backend. Iceberg is the default and uses
+`catalog`. Set `table.format` to `DELTA` to select `delta`. When switching
+formats, replace the backend settings with those for the selected format.
+
 ## Basic Iceberg configuration
 
 ```json
@@ -42,7 +46,9 @@ omitted, Tableflow uses the Kafka topic name.
 | `kafka.topic` | Yes | — | Topic that Tableflow reads. |
 | `kafka.groupId` | Yes | — | Consumer group used for this materialization. |
 | `kafka.autoOffsetReset` | No | `earliest` | Start at the beginning or at new records when the group has no committed offset and the table has no source checkpoint. |
-| `consumer` | No | Kafka client defaults, with `isolationLevel: read_committed` | Consumer options supported by [`kafka-platform`](https://github.com/Lakehouse-Typescript/kafka-platform). Tableflow commits group offsets after table writes; keep `autoCommitIntervalMs` unset to preserve that ordering. Set `isolationLevel: read_uncommitted` to include records from open or aborted transactions. |
+| `consumer` | No | Kafka client defaults, with `isolationLevel: read_committed` | Consumer options supported by [`kafka-platform`](https://github.com/Lakehouse-Typescript/kafka-platform). Tableflow controls offset commits after table writes. Set `isolationLevel: read_uncommitted` to include records from open or aborted transactions. |
+| `stallTimeoutMs` | No | `300000` | Time without commit progress for an active batch before reporting a stall. Set to zero to disable reporting. |
+| `maxBufferedBytes` | No | `268435456` | Maximum estimated bytes of Kafka records retained for batching. Oversized input stops materialization before its offsets are committed. |
 
 The `kafka` object also accepts the Kafka client connection options, including
 TLS and SASL settings supported by `kafka-platform`.
@@ -52,11 +58,43 @@ When a table checkpoint exists, Tableflow seeks to its saved partition offsets
 on each consumer assignment. Configuration keys are checked at startup to catch
 spelling errors.
 
-## Schema Registry and wire formats
+## JSON schemas and Schema Registry
 
-`schemaRegistry.baseUrl` is required. The client also accepts `basicAuth`, a
+For raw JSON, provide a schema for the value directly
+
+```json
+{
+  "sourceSchemas": {
+    "value": {
+      "type": "JSON",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "integer" },
+          "amount": { "type": "integer" }
+        },
+        "required": ["id", "amount"],
+        "additionalProperties": false
+      }
+    }
+  }
+}
+```
+
+The same setting is available for JSON object keys. Each role can use an inline
+schema or a registry subject. Keys without a schema remain available as bytes.
+For development, `{"type":"JSON_SAMPLE","samples":[{"id":1,"amount":100}]}`
+infers a schema from supplied examples. Include representative values for optional
+fields, nested objects, and array items. The inferred schema stays fixed for
+the run and validates every record. `inferJsonSchema(samples)` also exposes the
+generated schema so you can review and reuse it.
+
+`schemaRegistry.baseUrl` supplies schemas for registry subjects. The client also accepts `basicAuth`, a
 `bearerToken`, custom `headers`, or a custom `fetch` implementation. Supply one
 authentication method for the registry.
+
+Point Tableflow at any Confluent-compatible registry. For a local registry,
+run an installed `schema-registry-kafka --bootstrap-servers localhost:9092`.
 
 Schema Registry requests use a 10-second timeout and retry transient network,
 HTTP 429, and HTTP 5xx responses three times by default. Configure
@@ -73,15 +111,15 @@ Set `schemaSubjects.key` or `schemaSubjects.value` to use different subjects.
 
 | Setting | Default | Behavior |
 | --- | --- | --- |
-| `wireFormat.key` | `AUTO` | Decode a Confluent-framed key when its header is present; otherwise keep the key as bytes. Set `RAW` to decode unframed keys with the latest key subject schema. |
-| `wireFormat.value` | `AUTO` | Decode a Confluent-framed value when its header is present; otherwise read the latest schema from the value subject. |
+| `wireFormat.key` | `AUTO` | Decode an inline key schema or a framed registry key. Other keys remain bytes. Set `RAW` to use the latest registry key schema. |
+| `wireFormat.value` | `AUTO` | Decode an inline JSON value or a framed registry value. Raw registry values use the latest value subject. |
 | `schemaRegistry.timeoutMs` | `10000` | Maximum time for one registry request. |
 | `schemaRegistry.maxRetries` | `3` | Retries for transient network, HTTP 429, and HTTP 5xx responses; accepts `0` through `10`. |
 | `schemaRegistry.latestSchemaCacheMs` | `0` | How long to reuse the latest schema across poll batches; `0` refreshes on each poll batch. |
 
 Set a role to `CONFLUENT` when all records for that role use Confluent framing,
-or `RAW` when they contain schema data without a Confluent header. Supported
-Schema Registry schema types are Avro, JSON Schema, and Protobuf.
+or `RAW` when they contain schema data without a Confluent header. Inline JSON
+sources use raw JSON. Supported Schema Registry types are Avro, JSON Schema, and Protobuf.
 In `AUTO`, a value beginning with byte `0x00` and at least five bytes is treated
 as framed. Set `wireFormat.value` to `RAW` for raw Avro values with that prefix.
 
@@ -98,17 +136,24 @@ enables the local adapter for development.
 | `table.name` | No | Kafka topic name | Iceberg table name. |
 | `table.format` | No | `ICEBERG` | Selects Iceberg or Delta output. |
 | `table.writeMode` | No | `APPEND` | Selects append or keyed upsert writes. |
+| `table.icebergMergeOnRead` | No | `false` | Enables Iceberg merge-on-read for UPSERT and sets the table's `write.merge.mode` property. |
 | `table.recordFailureStrategy` | No | `FAIL` | Keep invalid Kafka records at the current checkpoint (`FAIL`) or skip them while recording their offsets (`SKIP`). |
 | `table.metadataColumnNamingScheme` | No | `PORTABLE` | Selects the source metadata column names. |
 | `table.allowUncheckpointedExistingTable` | No | `false` | Allow an existing table with no saved Tableflow checkpoint to begin from the configured Kafka group position. |
-| `table.batch.maxRecords` | No | No limit | Maximum records per table commit when batching is enabled. |
-| `table.batch.maxWaitMs` | No | `1000` | Maximum time to collect a batch when batching is enabled. |
+| `table.batch.maxRecords` | No | `10000` | Maximum records per table commit. |
+| `table.batch.maxBytes` | No | `33554432` | Estimated working bytes per table commit. |
+| `table.batch.maxWaitMs` | No | `1000` with `table.batch`, `25` for default UPSERT batching | Maximum time to collect a batch. |
 
 Set `table.batch` to collect records across polls, for example
-`{"maxRecords": 5000, "maxWaitMs": 2000}`. Without `table.batch`, each poll is
-committed separately.
+`{"maxRecords": 5000, "maxBytes": 33554432, "maxWaitMs": 2000}`. The default
+UPSERT window collects ready polls for up to 25 ms. APPEND commits each poll
+separately within the record and byte limits. Set `maxWaitMs` to `0` to
+commit immediately. The byte estimate includes payload expansion and per-record
+overhead. A single record larger than the limit is committed on its own.
+Full batches already in the buffer are committed before the next poll.
 
-`SKIP` applies to invalid Kafka record payloads, keys, and required values. It
+`SKIP` applies to invalid Kafka record payloads, keys, required values, and
+records whose schema ID the registry confirms is unregistered. It
 persists skipped offsets with the rest of the batch, including an empty commit
 when an output table exists and the batch produces no rows. Schema Registry,
 catalog, and storage failures remain visible as run failures. The materializer
