@@ -1,27 +1,9 @@
-import { Buffer } from 'node:buffer';
-import { createRequire } from 'node:module';
-import { dirname, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { hasConfluentFrame, readConfluentSchemaId } from './confluent-frame.js';
+import { decodeAvroDatum, validateAvroSchema } from './avro-datum.js';
 import type { SchemaLookupResponse } from './schema-registry-client.js';
 import { TableflowError } from './errors.js';
 
-interface AvroDatumDecoder {
-  fromBuffer(bytes: Uint8Array): unknown;
-}
-
-interface CompiledAvroSchema {
-  schema: Record<string, unknown>;
-  decoder: AvroDatumDecoder;
-}
-
-type AvroCompiler = (schema: unknown) => AvroDatumDecoder;
-
-const requireModule = createRequire(import.meta.url);
-const avroTypeEntry = requireModule.resolve('avro-type');
-const avroTypeModule = (await import(
-  pathToFileURL(resolve(dirname(avroTypeEntry), 'avro/type.js')).href
-)) as { compile: AvroCompiler };
-const compiledSchemas = new Map<string, CompiledAvroSchema>();
+const schemas = new Map<string, Record<string, unknown>>();
 const MAX_COMPILED_SCHEMAS = 256;
 
 export interface DecodedConfluentAvro {
@@ -31,12 +13,12 @@ export interface DecodedConfluentAvro {
   value: unknown;
 }
 
-function compiledSchema(schemaText: string): CompiledAvroSchema {
-  const cached = compiledSchemas.get(schemaText);
+function parsedSchema(text: string): Record<string, unknown> {
+  const cached = schemas.get(text);
   if (cached) return cached;
   let schema: unknown;
   try {
-    schema = JSON.parse(schemaText) as unknown;
+    schema = JSON.parse(text) as unknown;
   } catch (cause) {
     throw new TableflowError('SCHEMA_REGISTRY_INVALID', 'Registry returned invalid Avro schema JSON', {
       cause,
@@ -45,21 +27,16 @@ function compiledSchema(schemaText: string): CompiledAvroSchema {
   if (typeof schema !== 'object' || schema === null || Array.isArray(schema)) {
     throw new TableflowError('SCHEMA_UNSUPPORTED', 'Avro root schema must be a record');
   }
-  let decoder: AvroDatumDecoder;
   try {
-    decoder = avroTypeModule.compile(schema);
+    validateAvroSchema(text);
   } catch (cause) {
     throw new TableflowError('SCHEMA_REGISTRY_INVALID', 'Schema Registry returned an invalid Avro schema', {
       cause,
     });
   }
-  const compiled = { schema: schema as Record<string, unknown>, decoder };
-  if (compiledSchemas.size >= MAX_COMPILED_SCHEMAS) {
-    const first = compiledSchemas.keys().next();
-    if (!first.done) compiledSchemas.delete(first.value);
-  }
-  compiledSchemas.set(schemaText, compiled);
-  return compiled;
+  if (schemas.size >= MAX_COMPILED_SCHEMAS) schemas.delete(schemas.keys().next().value!);
+  schemas.set(text, schema as Record<string, unknown>);
+  return schema as Record<string, unknown>;
 }
 
 export function confluentSchemaId(input: Uint8Array): number {
@@ -69,12 +46,11 @@ export function confluentSchemaId(input: Uint8Array): number {
       'Kafka value does not use the Confluent Schema Registry wire format',
     );
   }
-  const bytes = Buffer.from(input.buffer, input.byteOffset, input.byteLength);
-  return bytes.readUInt32BE(1);
+  return readConfluentSchemaId(input);
 }
 
 export function hasConfluentSchemaId(input: Uint8Array): boolean {
-  return input.byteLength >= 5 && input[0] === 0;
+  return hasConfluentFrame(input);
 }
 
 export function decodeConfluentAvro(
@@ -89,19 +65,13 @@ export function decodeConfluentAvro(
       `Schema Registry format ${schemaType} is outside this materializer slice`,
     );
   }
-  const compiled = compiledSchema(schemaResponse.schema);
-  const datum = framed ? input.subarray(5) : input;
+  const schema = parsedSchema(schemaResponse.schema);
+  const schemaId = framed ? confluentSchemaId(input) : undefined;
   let value: unknown;
   try {
-    value = compiled.decoder.fromBuffer(datum);
+    value = decodeAvroDatum(schemaResponse.schema, framed ? input.subarray(5) : input);
   } catch (cause) {
-    if (cause instanceof TableflowError) throw cause;
     throw new TableflowError('KAFKA_RECORD_INVALID', 'Avro datum is invalid', { cause });
   }
-  return {
-    schemaId: framed ? confluentSchemaId(input) : undefined,
-    schemaText: schemaResponse.schema,
-    schema: compiled.schema,
-    value,
-  };
+  return { schemaId, schemaText: schemaResponse.schema, schema, value };
 }

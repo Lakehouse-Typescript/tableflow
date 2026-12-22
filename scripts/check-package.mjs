@@ -33,8 +33,13 @@ if (/bin\[tableflow\].*invalid and removed/u.test(output)) {
 
 const reports = JSON.parse(result.stdout);
 const files = new Set(reports[0]?.files.map((file) => file.path));
-if (!files.has(cliPath)) {
-  throw new Error(`The packed npm archive does not include ${cliPath}`);
+for (const path of [
+  cliPath,
+  'examples/iceberg-pipeline.mjs',
+  'examples/support/local-stack.mjs',
+  'examples/read-iceberg.py',
+]) {
+  if (!files.has(path)) throw new Error(`The packed npm archive does not include ${path}`);
 }
 
-console.log(`Package archive includes the ${cliPath} executable.`);
+console.log('Package archive includes the executable and Iceberg example.');

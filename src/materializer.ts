@@ -4,23 +4,26 @@ import { link, mkdir, open, rename, rm } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { IcebergType, RestTable, Schema } from 'iceberg-typescript';
+import type { RestTable } from 'iceberg-typescript';
+import type { RestTransaction } from 'iceberg-typescript/rest';
+import { decimalParts, mutableSchema, type IcebergType, type Schema } from './schema-types.js';
 import { RestCatalog } from 'iceberg-typescript';
 import { localFileIO } from 'iceberg-typescript/storage';
 import type {
   KafkaConsumer,
+  KafkaConsumerOptions,
   KafkaConsumerOffsetCommit,
   KafkaConsumerPartition,
   KafkaConsumerRecord,
 } from 'kafka-platform/client';
-import { KafkaBrokerError, KafkaClient, KafkaTransportError } from 'kafka-platform/client';
+import { KafkaClient } from 'kafka-platform/client';
 import { SchemaRegistryClient } from './schema-registry-client.js';
 import type { DeltaFileIO } from './delta-table.js';
 import type { LatestSchemaResponse } from './schema-registry-client.js';
 import { validateConfig } from './config.js';
 import type { TableflowMaterializerConfig } from './config.js';
 import { TableflowError } from './errors.js';
-import { isPermanentConnectionFailure } from './http.js';
+import { isKafkaRebalanceError, isRetryableMaterializationError } from './retry-policy.js';
 import { icebergSchemaForSources } from './schema-mapping.js';
 import { DeltaTableWriter } from './delta-table.js';
 import type { DeltaTableSnapshot } from './delta-table.js';
@@ -33,6 +36,35 @@ interface SourceOffset {
   topic: string;
   partition: number;
   nextOffset: bigint;
+}
+
+const defaultBatchRecords = 10_000;
+const defaultBatchBytes = 32 * 1024 * 1024;
+const defaultUpsertBatchWaitMs = 25;
+const defaultMaxBufferedBytes = 256 * 1024 * 1024;
+
+function estimatedRecordBytes(record: KafkaConsumerRecord): number {
+  let payload = (record.key?.byteLength ?? 0) + (record.value?.byteLength ?? 0);
+  for (const header of record.headers) {
+    payload += header.key.length * 2 + (header.value?.byteLength ?? 0);
+  }
+  return 1024 + payload * 4;
+}
+
+function batchRecordCount(
+  records: readonly KafkaConsumerRecord[],
+  maxRecords: number,
+  maxBytes: number,
+): number {
+  let bytes = 0;
+  let count = 0;
+  for (const record of records) {
+    const next = estimatedRecordBytes(record);
+    if (count > 0 && (count >= maxRecords || bytes + next > maxBytes)) break;
+    bytes += next;
+    count++;
+  }
+  return count;
 }
 
 interface MaterializedEvent {
@@ -78,20 +110,11 @@ function signedInteger(value: bigint, bits: 32 | 64, type: string): bigint {
 }
 
 function coerceDecimal(value: unknown, type: string): string {
-  const match = /^decimal\((\d+),(\d+)\)$/u.exec(type);
-  if (!match) throw new TableflowError('SCHEMA_UNSUPPORTED', `Invalid Iceberg decimal type '${type}'`);
-  const precision = Number(match[1]);
-  const scale = Number(match[2]);
-  if (
-    !Number.isSafeInteger(precision) ||
-    precision < 1 ||
-    precision > 38 ||
-    !Number.isSafeInteger(scale) ||
-    scale < 0 ||
-    scale > precision
-  ) {
+  const parts = decimalParts(type);
+  if (!parts || parts[1] < 0) {
     throw new TableflowError('SCHEMA_UNSUPPORTED', `Invalid Iceberg decimal type '${type}'`);
   }
+  const [precision, scale] = parts;
   const input =
     typeof value === 'string'
       ? value
@@ -160,6 +183,13 @@ function coerceValue(value: unknown, type: IcebergType): unknown {
     }
     if ((type === 'string' || type === 'uuid') && typeof value !== 'string') {
       throw new TableflowError('KAFKA_RECORD_INVALID', `Value is not a string for Iceberg type '${type}'`);
+    }
+    if (
+      (type === 'string' || type === 'uuid') &&
+      typeof value === 'string' &&
+      /[\uD800-\uDFFF]/u.test(value)
+    ) {
+      throw new TableflowError('KAFKA_RECORD_INVALID', 'String contains an unpaired Unicode surrogate');
     }
     if (type === 'binary' && !(value instanceof Uint8Array)) {
       throw new TableflowError('KAFKA_RECORD_INVALID', "Value is not binary for Iceberg type 'binary'");
@@ -332,14 +362,67 @@ export interface TableflowMaterializerStatus {
   readonly tombstonesSkipped: bigint;
   readonly tombstonesDeleted: bigint;
   readonly lastCommittedAt: string | undefined;
+  readonly stalledSince?: string;
   readonly lastError: string | undefined;
   readonly lastErrorCause: unknown;
+  toJSON(): TableflowMaterializerStatusJson;
+}
+
+export interface TableflowMaterializerStatusJson {
+  readonly state: TableflowMaterializerStatus['state'];
+  readonly topic: string;
+  readonly table: string;
+  readonly recordsRead: string;
+  readonly recordsWritten: string;
+  readonly recordsSkipped: string;
+  readonly lastSkippedRecord:
+    | {
+        readonly topic: string;
+        readonly partition: number;
+        readonly offset: string;
+        readonly error: string;
+      }
+    | undefined;
+  readonly tombstonesSkipped: string;
+  readonly tombstonesDeleted: string;
+  readonly lastCommittedAt: string | undefined;
+  readonly stalledSince?: string;
+  readonly lastError: string | undefined;
+  readonly lastErrorCause: string | undefined;
+}
+
+function statusJson(status: Omit<TableflowMaterializerStatus, 'toJSON'>): TableflowMaterializerStatusJson {
+  let lastErrorCause: string | undefined;
+  if (status.lastErrorCause !== undefined) {
+    try {
+      lastErrorCause =
+        status.lastErrorCause instanceof Error
+          ? `${status.lastErrorCause.name}: ${status.lastErrorCause.message}`
+          : String(status.lastErrorCause);
+    } catch {
+      lastErrorCause = 'Unprintable error';
+    }
+  }
+  return {
+    ...status,
+    recordsRead: status.recordsRead.toString(),
+    recordsWritten: status.recordsWritten.toString(),
+    recordsSkipped: status.recordsSkipped.toString(),
+    lastSkippedRecord: status.lastSkippedRecord
+      ? { ...status.lastSkippedRecord, offset: status.lastSkippedRecord.offset.toString() }
+      : undefined,
+    tombstonesSkipped: status.tombstonesSkipped.toString(),
+    tombstonesDeleted: status.tombstonesDeleted.toString(),
+    lastErrorCause,
+  };
 }
 
 export type TableflowMaterializerEvent =
   | { type: 'started' | 'stopped'; topic: string; table: string }
   | { type: 'retry'; topic: string; attempt: number; delayMs: number; error: unknown }
   | { type: 'committed'; topic: string; records: number; written: number; at: string }
+  | { type: 'stalled'; topic: string; since: string }
+  | { type: 'resumed'; topic: string; since: string; at: string }
   | { type: 'skipped'; topic: string; partition: number; offset: bigint; error: string }
   | { type: 'checkpoint_failed'; topic: string; error: unknown }
   | { type: 'failed'; topic: string; error: unknown };
@@ -347,27 +430,11 @@ export type TableflowMaterializerEvent =
 export interface TableflowMaterializerObserver {
   onEvent?: (event: TableflowMaterializerEvent) => void;
   onMetric?: (metric: {
-    name: 'records_read' | 'records_written' | 'records_skipped' | 'commits' | 'retries';
+    name: 'records_read' | 'records_written' | 'records_skipped' | 'commits' | 'retries' | 'stalls';
     value: number;
     labels: Readonly<Record<string, string>>;
   }) => void;
 }
-
-const RETRYABLE_NETWORK_CODES = new Set([
-  'ECONNABORTED',
-  'ECONNREFUSED',
-  'ECONNRESET',
-  'EAI_AGAIN',
-  'ENETDOWN',
-  'ENETUNREACH',
-  'EPIPE',
-  'ETIMEDOUT',
-  'UND_ERR_BODY_TIMEOUT',
-  'UND_ERR_CONNECT_TIMEOUT',
-  'UND_ERR_HEADERS_TIMEOUT',
-  'UND_ERR_SOCKET',
-]);
-const RETRYABLE_KAFKA_CODES = new Set([5, 6, 7, 8, 9, 13, 14, 15, 16, 56, 74, 75, 78, 80, 100]);
 
 function isAbortFailure(cause: unknown, signal?: AbortSignal): boolean {
   if (!signal?.aborted) return false;
@@ -379,36 +446,6 @@ function isAbortFailure(cause: unknown, signal?: AbortSignal): boolean {
     if (typeof current !== 'object' || current === null) return false;
     const error = current as Record<string, unknown>;
     if (error['name'] === 'AbortError' || error['code'] === 'ABORT_ERR') return true;
-    current = error['cause'];
-  }
-  return false;
-}
-
-function isRetryableError(cause: unknown): boolean {
-  if (isPermanentConnectionFailure(cause)) return false;
-  const seen = new Set<unknown>();
-  let current = cause;
-  while (current !== undefined && current !== null && !seen.has(current)) {
-    seen.add(current);
-    if (typeof current !== 'object') break;
-    const error = current as Record<string, unknown>;
-    if (error['icebergCode'] === 'COMMIT_STATE_UNKNOWN') return false;
-    if (current instanceof KafkaBrokerError) {
-      return RETRYABLE_KAFKA_CODES.has(current.errorCode);
-    }
-    if (current instanceof KafkaTransportError) return true;
-    if (
-      current instanceof AggregateError &&
-      current.errors.length > 0 &&
-      current.errors.every((error: unknown) => isRetryableError(error))
-    )
-      return true;
-    if (error['retryable'] === true) return true;
-    if (error['icebergCode'] === 'COMMIT_CONFLICT') return true;
-    const status = error['status'];
-    if (typeof status === 'number' && (status === 408 || status === 429 || status >= 500)) return true;
-    const code = error['code'];
-    if (typeof code === 'string' && RETRYABLE_NETWORK_CODES.has(code)) return true;
     current = error['cause'];
   }
   return false;
@@ -427,6 +464,7 @@ export class TableflowMaterializer {
   readonly #delta: DeltaTableWriter | undefined;
   #table: RestTable | undefined;
   #tableSchema: Schema | undefined;
+  #icebergCheckpointSnapshotId: bigint | number | null = null;
   #state: TableflowMaterializerStatus['state'] = 'starting';
   #recordsRead = 0n;
   #recordsWritten = 0n;
@@ -442,6 +480,7 @@ export class TableflowMaterializer {
   #restoreAllOnRewind = false;
   #assignmentRevision = 0;
   #lastCommittedAt: string | undefined;
+  #stalledSince: string | undefined;
   #lastError: string | undefined;
   #lastErrorCause: unknown;
   #runStarted = false;
@@ -452,7 +491,10 @@ export class TableflowMaterializer {
     this.#config = validateConfig(config);
     this.#observer = observer;
     this.#kafka = new KafkaClient(config.kafka);
-    this.#schemas = new SourceSchemas(config, new SchemaRegistryClient(config.schemaRegistry));
+    this.#schemas = new SourceSchemas(
+      config,
+      config.schemaRegistry ? new SchemaRegistryClient(config.schemaRegistry) : undefined,
+    );
     if ((config.table.format ?? 'ICEBERG') === 'ICEBERG') {
       this.#delta = undefined;
     } else {
@@ -480,7 +522,7 @@ export class TableflowMaterializer {
   }
 
   get status(): TableflowMaterializerStatus {
-    return {
+    const status = {
       state: this.#state,
       topic: this.#config.kafka.topic,
       table: this.#config.delta?.location ?? this.#config.table.name ?? this.#config.kafka.topic,
@@ -491,9 +533,13 @@ export class TableflowMaterializer {
       tombstonesSkipped: this.#tombstonesSkipped,
       tombstonesDeleted: this.#tombstonesDeleted,
       lastCommittedAt: this.#lastCommittedAt,
+      ...(this.#stalledSince === undefined ? {} : { stalledSince: this.#stalledSince }),
       lastError: this.#lastError,
       lastErrorCause: this.#lastErrorCause,
     };
+    return Object.defineProperty(status, 'toJSON', {
+      value: () => statusJson(status),
+    }) as TableflowMaterializerStatus;
   }
 
   async run(options: { signal?: AbortSignal } = {}): Promise<void> {
@@ -504,6 +550,40 @@ export class TableflowMaterializer {
     this.#runStarted = true;
     let runFailure: unknown;
     let hasRunFailure = false;
+    const stallTimeoutMs = this.#config.stallTimeoutMs ?? 300_000;
+    let stallTimer: ReturnType<typeof setTimeout> | undefined;
+    const watchProgress = (): void => {
+      if (stallTimeoutMs === 0 || stallTimer !== undefined) return;
+      const since = new Date().toISOString();
+      stallTimer = setTimeout(() => {
+        this.#stalledSince = since;
+        const topic = this.#config.kafka.topic;
+        process.emitWarning(
+          `Tableflow has made no commit progress for topic '${topic}' for ${stallTimeoutMs}ms`,
+          {
+            code: 'TABLEFLOW_STALLED',
+            type: 'TableflowWarning',
+          },
+        );
+        this.#emitEvent({ type: 'stalled', topic, since });
+        this.#emitMetric('stalls', 1);
+      }, stallTimeoutMs);
+      stallTimer.unref();
+    };
+    const clearProgressWatch = (resumed = false): void => {
+      if (stallTimer !== undefined) clearTimeout(stallTimer);
+      stallTimer = undefined;
+      const since = this.#stalledSince;
+      this.#stalledSince = undefined;
+      if (resumed && since !== undefined) {
+        this.#emitEvent({
+          type: 'resumed',
+          topic: this.#config.kafka.topic,
+          since,
+          at: new Date().toISOString(),
+        });
+      }
+    };
     try {
       if (signal?.aborted) {
         this.#state = 'stopped';
@@ -518,26 +598,43 @@ export class TableflowMaterializer {
           retryAttempt = 0;
           break;
         } catch (cause) {
-          if (isAbortFailure(cause, signal) || !isRetryableError(cause)) throw cause;
+          if (isAbortFailure(cause, signal) || !isRetryableMaterializationError(cause)) throw cause;
           await this.#waitForRetry(cause, retryAttempt++, signal);
         }
       }
       const consumer = this.#createConsumer();
       this.#consumer = consumer;
-      consumer.subscribe([this.#config.kafka.topic]);
+      await consumer.subscribe([this.#config.kafka.topic]);
       this.#state = 'running';
       this.#emitEvent({ type: 'started', topic: this.#config.kafka.topic, table: this.status.table });
-      const batchConfig = this.#config.table.batch;
-      const maxRecords = batchConfig?.maxRecords ?? Number.MAX_SAFE_INTEGER;
+      const batchConfig =
+        this.#config.table.batch ??
+        (this.#config.table.writeMode === 'UPSERT'
+          ? {
+              maxRecords: defaultBatchRecords,
+              maxBytes: defaultBatchBytes,
+              maxWaitMs: defaultUpsertBatchWaitMs,
+            }
+          : undefined);
+      const maxRecords = batchConfig?.maxRecords ?? defaultBatchRecords;
+      const maxBytes = batchConfig?.maxBytes ?? defaultBatchBytes;
+      const maxBufferedBytes = this.#config.maxBufferedBytes ?? defaultMaxBufferedBytes;
       const maxWaitMs = batchConfig ? (batchConfig.maxWaitMs ?? 1_000) : 0;
       let buffered: KafkaConsumerRecord[] = [];
+      let bufferedBytes = 0;
       let bufferedSince = 0;
       let bufferedRevision = this.#assignmentRevision;
       while (!signal?.aborted) {
+        if (buffered.length > 0) watchProgress();
         let polled: readonly KafkaConsumerRecord[] = [];
+        let pollWaitElapsed = false;
         const remainingWaitMs =
           batchConfig && buffered.length > 0 ? maxWaitMs - (Date.now() - bufferedSince) : undefined;
-        if (remainingWaitMs === undefined || remainingWaitMs > 0) {
+        if (
+          (buffered.length === 0 ||
+            (batchConfig && buffered.length < maxRecords && bufferedBytes < maxBytes)) &&
+          (remainingWaitMs === undefined || remainingWaitMs > 0)
+        ) {
           const pollTimeout = remainingWaitMs === undefined ? undefined : new AbortController();
           const timer = pollTimeout
             ? setTimeout(
@@ -553,8 +650,10 @@ export class TableflowMaterializer {
           try {
             polled = await consumer.poll(pollSignal ? { signal: pollSignal } : {});
           } catch (cause) {
-            if (!(pollTimeout && !signal?.aborted && isAbortFailure(cause, pollTimeout.signal))) {
-              if (isAbortFailure(cause, signal) || !isRetryableError(cause)) throw cause;
+            if (pollTimeout && !signal?.aborted && isAbortFailure(cause, pollTimeout.signal)) {
+              pollWaitElapsed = true;
+            } else {
+              if (isAbortFailure(cause, signal) || !isRetryableMaterializationError(cause)) throw cause;
               await this.#waitForRetry(cause, retryAttempt++, signal);
               continue;
             }
@@ -566,6 +665,7 @@ export class TableflowMaterializer {
         if (bufferedRevision !== this.#assignmentRevision) {
           await this.#rewindBatch(buffered.concat(polled));
           buffered = [];
+          bufferedBytes = 0;
           bufferedSince = 0;
           bufferedRevision = this.#assignmentRevision;
           continue;
@@ -574,15 +674,26 @@ export class TableflowMaterializer {
           this.#recordsRead += BigInt(polled.length);
           this.#emitMetric('records_read', polled.length);
           if (buffered.length === 0) bufferedSince = Date.now();
-          for (const record of polled) buffered.push(record);
+          for (const record of polled) {
+            const recordBytes = estimatedRecordBytes(record);
+            if (bufferedBytes + recordBytes > maxBufferedBytes) {
+              throw new TableflowError(
+                'MATERIALIZATION_FAILED',
+                `Kafka records exceed maxBufferedBytes (${maxBufferedBytes}); reduce consumer fetch or poll sizes, or raise the limit`,
+              );
+            }
+            buffered.push(record);
+            bufferedBytes += recordBytes;
+          }
         }
         if (buffered.length === 0) continue;
-        const batchExpired = batchConfig !== undefined && Date.now() - bufferedSince >= maxWaitMs;
-        if (batchConfig && buffered.length < maxRecords && !batchExpired) continue;
-        const batchRecords = buffered.splice(
-          0,
-          batchConfig ? Math.min(maxRecords, buffered.length) : buffered.length,
-        );
+        watchProgress();
+        const batchExpired =
+          pollWaitElapsed || (batchConfig !== undefined && Date.now() - bufferedSince >= maxWaitMs);
+        if (batchConfig && buffered.length < maxRecords && bufferedBytes < maxBytes && !batchExpired)
+          continue;
+        const batchRecords = buffered.splice(0, batchRecordCount(buffered, maxRecords, maxBytes));
+        for (const record of batchRecords) bufferedBytes -= estimatedRecordBytes(record);
         const recordsWrittenBefore = this.#recordsWritten;
         let materialized = false;
         for (;;) {
@@ -593,22 +704,40 @@ export class TableflowMaterializer {
             ) {
               await this.#rewindBatch(batchRecords.concat(buffered));
               buffered = [];
+              bufferedBytes = 0;
               bufferedSince = 0;
               bufferedRevision = this.#assignmentRevision;
               retryAttempt = 0;
+              clearProgressWatch();
               break;
             }
             materialized = true;
             if (bufferedRevision !== this.#assignmentRevision) {
               await this.#rewindBatch(batchRecords.concat(buffered));
               buffered = [];
+              bufferedBytes = 0;
               bufferedSince = 0;
               bufferedRevision = this.#assignmentRevision;
               retryAttempt = 0;
+              clearProgressWatch();
               break;
             }
-            await consumer.commit(offsetCommits(batchRecords, this.#sourceOffsets));
+            try {
+              await consumer.commit(offsetCommits(batchRecords, this.#sourceOffsets));
+            } catch (cause) {
+              if (!isKafkaRebalanceError(cause)) throw cause;
+              // Polling drives the consumer's rejoin. The table checkpoint already
+              // contains this batch, so restore positions before polling again.
+              await this.#waitForRetry(cause, retryAttempt++, signal);
+              this.#restoreAllOnRewind = true;
+              await this.#rewindBatch(batchRecords.concat(buffered));
+              buffered = [];
+              bufferedBytes = 0;
+              bufferedSince = 0;
+              bufferedRevision = this.#assignmentRevision;
+            }
             this.#lastCommittedAt = new Date().toISOString();
+            clearProgressWatch(true);
             const written = Number(this.#recordsWritten - recordsWrittenBefore);
             this.#emitEvent({
               type: 'committed',
@@ -622,7 +751,7 @@ export class TableflowMaterializer {
             retryAttempt = 0;
             break;
           } catch (cause) {
-            if (isAbortFailure(cause, signal) || !isRetryableError(cause)) throw cause;
+            if (isAbortFailure(cause, signal) || !isRetryableMaterializationError(cause)) throw cause;
             await this.#waitForRetry(cause, retryAttempt++, signal);
           }
         }
@@ -644,6 +773,7 @@ export class TableflowMaterializer {
       this.#emitEvent({ type: 'failed', topic: this.#config.kafka.topic, error: cause });
       throw cause;
     } finally {
+      clearProgressWatch();
       await this.#closeAfterRun(hasRunFailure, runFailure);
     }
   }
@@ -722,15 +852,17 @@ export class TableflowMaterializer {
         await this.#restoreAssignedPartitions(partitions);
       },
     };
-    return this.#kafka.consumer({
+    const options = {
       ...this.#config.consumer,
       groupId: this.#config.kafka.groupId,
+      enableAutoCommit: false,
       autoOffsetReset: this.#hasSourceCheckpoint
         ? 'earliest'
         : (this.#config.kafka.autoOffsetReset ?? 'earliest'),
       isolationLevel: this.#config.consumer?.isolationLevel ?? 'read_committed',
       rebalanceListener,
-    });
+    } satisfies KafkaConsumerOptions & { readonly enableAutoCommit: false };
+    return this.#kafka.consumer(options);
   }
 
   async #restoreAssignedPartitions(partitions: readonly KafkaConsumerPartition[]): Promise<void> {
@@ -778,6 +910,7 @@ export class TableflowMaterializer {
     this.#tableSchema = this.#table.schema as Schema;
     await this.#loadSourceCheckpoint(signal);
     await this.#ensureSourceTopicMarker(signal);
+    await this.#ensureIcebergMergeOnRead(signal);
   }
 
   async #loadSourceCheckpoint(signal?: AbortSignal): Promise<void> {
@@ -809,21 +942,21 @@ export class TableflowMaterializer {
         'Cannot determine the active Iceberg snapshot for Kafka offset recovery',
       );
     }
-    const currentSnapshot =
-      resolvedSnapshotId === undefined || resolvedSnapshotId === null || resolvedSnapshotId === -1n
-        ? undefined
-        : snapshots.find((snapshot) => snapshot['snapshot-id'] === resolvedSnapshotId);
-    if (
-      resolvedSnapshotId !== undefined &&
-      resolvedSnapshotId !== null &&
-      resolvedSnapshotId !== -1n &&
-      !currentSnapshot
-    ) {
+    const noActiveSnapshot =
+      resolvedSnapshotId === undefined ||
+      resolvedSnapshotId === null ||
+      resolvedSnapshotId === -1n ||
+      Object.is(resolvedSnapshotId, -1);
+    const currentSnapshot = noActiveSnapshot
+      ? undefined
+      : snapshots.find((snapshot) => snapshot['snapshot-id'] === resolvedSnapshotId);
+    if (!noActiveSnapshot && !currentSnapshot) {
       throw new TableflowError(
         'MATERIALIZATION_FAILED',
         'The active Iceberg snapshot is missing from table metadata; Kafka offsets cannot be recovered safely',
       );
     }
+    this.#icebergCheckpointSnapshotId = noActiveSnapshot ? null : (resolvedSnapshotId ?? null);
     const activeSnapshotIsEmpty = async (): Promise<boolean> => {
       if (!currentSnapshot) return true;
       const totalRecords = currentSnapshot.summary?.['total-records'];
@@ -987,6 +1120,19 @@ export class TableflowMaterializer {
     }
   }
 
+  async #ensureIcebergMergeOnRead(signal?: AbortSignal): Promise<void> {
+    if (!this.#config.table.icebergMergeOnRead || !this.#table) return;
+    if (this.#table.metadata['format-version'] < 2) {
+      throw new TableflowError(
+        'SCHEMA_UNSUPPORTED',
+        'Iceberg merge-on-read requires format version 2 or later',
+      );
+    }
+    if (this.#table.properties()['write.merge.mode'] === 'merge-on-read') return;
+    this.#table = await this.#table.updateProperties({ 'write.merge.mode': 'merge-on-read' }, [], { signal });
+    await this.#readIcebergCheckpoint(signal);
+  }
+
   #assertSourceClusterId(clusterId: string | undefined): void {
     if (clusterId !== undefined && clusterId !== this.#sourceClusterId) {
       throw new TableflowError(
@@ -1088,13 +1234,14 @@ export class TableflowMaterializer {
     const latestUpsertEvents = new Map<string, MaterializedEvent>();
     const skippedRecords: { record: KafkaConsumerRecord; error: string }[] = [];
     let skippedTombstones = 0n;
-    const skipInvalidRecord = (record: KafkaConsumerRecord, cause: unknown): boolean => {
-      if (
-        this.#config.table.recordFailureStrategy !== 'SKIP' ||
-        !(cause instanceof TableflowError) ||
-        cause.code !== 'KAFKA_RECORD_INVALID'
-      ) {
-        return false;
+    const handleInvalidRecord = (record: KafkaConsumerRecord, cause: unknown): boolean => {
+      if (!(cause instanceof TableflowError) || cause.code !== 'KAFKA_RECORD_INVALID') return false;
+      if (this.#config.table.recordFailureStrategy !== 'SKIP') {
+        throw new TableflowError(
+          cause.code,
+          `Kafka record at topic '${record.topic}' partition ${record.partition} offset ${record.offset}: ${cause.message}`,
+          { cause },
+        );
       }
       skippedRecords.push({ record, error: cause.message });
       return true;
@@ -1130,13 +1277,14 @@ export class TableflowMaterializer {
           if (record.key === null) {
             throw new TableflowError('KAFKA_RECORD_INVALID', 'UPSERT tombstones require a Kafka key');
           }
-          key =
+          const decodedKey =
             record.key.byteLength > 0
-              ? await this.#schemas.tryDecode(record.key, 'key', latestSchemas, signal)
+              ? this.#schemas.tryDecodeAvailable(record.key, 'key', latestSchemas, signal)
               : undefined;
+          key = decodedKey instanceof Promise ? await decodedKey : decodedKey;
           identity = this.#upsertIdentity(record);
         } catch (cause) {
-          if (skipInvalidRecord(record, cause)) continue;
+          if (handleInvalidRecord(record, cause)) continue;
           throw cause;
         }
         latestUpsertEvents.set(identity, {
@@ -1152,17 +1300,19 @@ export class TableflowMaterializer {
         if (mode === 'UPSERT' && record.key === null) {
           throw new TableflowError('KAFKA_RECORD_INVALID', 'UPSERT records require a Kafka key');
         }
-        const decodedValue = await this.#schemas.decode(record.value, 'value', latestSchemas, signal);
+        const decoding = this.#schemas.decodeAvailable(record.value, 'value', latestSchemas, signal);
+        const decodedValue = decoding instanceof Promise ? await decoding : decoding;
         if (!decodedValue) {
           throw new TableflowError('SCHEMA_UNSUPPORTED', 'Kafka value schema cannot be materialized');
         }
         value = decodedValue;
-        key =
+        const decodedKey =
           record.key !== null && record.key.byteLength > 0
-            ? await this.#schemas.tryDecode(record.key, 'key', latestSchemas, signal)
+            ? this.#schemas.tryDecodeAvailable(record.key, 'key', latestSchemas, signal)
             : undefined;
+        key = decodedKey instanceof Promise ? await decodedKey : decodedKey;
       } catch (cause) {
-        if (skipInvalidRecord(record, cause)) continue;
+        if (handleInvalidRecord(record, cause)) continue;
         throw cause;
       }
       const schemaPair = JSON.stringify([
@@ -1223,7 +1373,7 @@ export class TableflowMaterializer {
       try {
         row = tableRow(event);
       } catch (cause) {
-        if (skipInvalidRecord(record, cause)) continue;
+        if (handleInvalidRecord(record, cause)) continue;
         throw cause;
       }
       if (mode === 'APPEND') {
@@ -1252,10 +1402,11 @@ export class TableflowMaterializer {
           this.#tableSchema = snapshot.schema;
           this.#sourceOffsets = new Map(snapshot.sourceOffsets);
         } else {
-          this.#table = await this.#table!.append(appendRows, {
-            signal,
-            retries: 0,
-            snapshotSummary: snapshotOffsetSummary(checkpoint),
+          await this.#writeIceberg(signal, async (transaction) => {
+            await transaction.append(appendRows, {
+              signal,
+              snapshotSummary: snapshotOffsetSummary(checkpoint),
+            });
           });
           this.#sourceOffsets = new Map(checkpoint);
         }
@@ -1319,17 +1470,26 @@ export class TableflowMaterializer {
           ...upsertRows,
           ...tombstoneRows.map((row) => ({ ...row, [tombstoneMarker]: true })),
         ];
-        this.#table = await this.#table!.mergeInto(mergeRows, {
-          keys: mergeColumns,
-          signal,
-          retries: 0,
-          snapshotSummary: snapshotOffsetSummary(checkpoint),
-          whenMatched: (_target, source) =>
-            (source as Record<string, unknown>)[tombstoneMarker] === true
-              ? { action: 'delete' }
-              : { action: 'update', values: source },
-          whenNotMatched: (source) =>
-            (source as Record<string, unknown>)[tombstoneMarker] === true ? undefined : source,
+        await this.#writeIceberg(signal, async (transaction) => {
+          const previousSnapshot = transaction.table.currentSnapshot()?.['snapshot-id'];
+          await transaction.mergeInto(mergeRows, {
+            keys: mergeColumns,
+            signal,
+            snapshotSummary: snapshotOffsetSummary(checkpoint),
+            whenMatched: (_target, source) =>
+              (source as Record<string, unknown>)[tombstoneMarker] === true
+                ? { action: 'delete' }
+                : { action: 'update', values: source },
+            whenNotMatched: (source) =>
+              (source as Record<string, unknown>)[tombstoneMarker] === true ? undefined : source,
+          });
+          if (transaction.table.currentSnapshot()?.['snapshot-id'] === previousSnapshot) {
+            await transaction.append([], {
+              signal,
+              commitEmpty: true,
+              snapshotSummary: snapshotOffsetSummary(checkpoint),
+            });
+          }
         });
         this.#sourceOffsets = new Map(checkpoint);
       }
@@ -1370,11 +1530,12 @@ export class TableflowMaterializer {
     }
     if (!this.#delta && this.#table) {
       try {
-        this.#table = await this.#table.append([], {
-          signal,
-          retries: 0,
-          commitEmpty: true,
-          snapshotSummary: snapshotOffsetSummary(checkpoint),
+        await this.#writeIceberg(signal, async (transaction) => {
+          await transaction.append([], {
+            signal,
+            commitEmpty: true,
+            snapshotSummary: snapshotOffsetSummary(checkpoint),
+          });
         });
       } catch (cause) {
         throw new TableflowError(
@@ -1418,7 +1579,7 @@ export class TableflowMaterializer {
   }
 
   #emitMetric(
-    name: 'records_read' | 'records_written' | 'records_skipped' | 'commits' | 'retries',
+    name: 'records_read' | 'records_written' | 'records_skipped' | 'commits' | 'retries' | 'stalls',
     value: number,
   ): void {
     try {
@@ -1493,7 +1654,13 @@ export class TableflowMaterializer {
         this.#table = await catalog.loadTable(identifier, { signal });
       } else {
         try {
-          this.#table = await catalog.createTable(identifier, schema, { signal });
+          this.#table = await catalog.createTable(identifier, mutableSchema(schema), {
+            signal,
+            ...(this.#config.table.icebergMergeOnRead && {
+              formatVersion: 2,
+              properties: { 'write.merge.mode': 'merge-on-read' },
+            }),
+          });
         } catch (cause) {
           if (!(await catalog.tableExists(identifier))) throw cause;
           this.#table = await catalog.loadTable(identifier, { signal });
@@ -1503,6 +1670,7 @@ export class TableflowMaterializer {
     }
     await this.#loadSourceCheckpoint(signal);
     await this.#ensureSourceTopicMarker(signal);
+    await this.#ensureIcebergMergeOnRead(signal);
     if (!this.#tableSchema) {
       this.#tableSchema = this.#table.schema as Schema;
     }
@@ -1514,7 +1682,10 @@ export class TableflowMaterializer {
     }
     if (!sameSchema(this.#tableSchema, schema)) {
       try {
-        this.#table = await this.#table.updateSchema((update) => update.unionByNameWith(schema), { signal });
+        this.#table = await this.#table.updateSchema(
+          (update) => update.unionByNameWith(mutableSchema(schema)),
+          { signal },
+        );
         this.#tableSchema = this.#table.schema as Schema;
         await this.#readIcebergCheckpoint(signal);
       } catch (cause) {
@@ -1547,6 +1718,44 @@ export class TableflowMaterializer {
       if (this.#catalogPromise === promise) this.#catalogPromise = undefined;
       throw cause;
     }
+  }
+
+  async #writeIceberg(
+    signal: AbortSignal | undefined,
+    write: (transaction: RestTransaction) => Promise<void>,
+  ): Promise<void> {
+    const catalog = await this.#getCatalog();
+    const identifier = {
+      namespace: this.#config.table.namespace,
+      name: this.#config.table.name ?? this.#config.kafka.topic,
+    };
+    await catalog.transaction(
+      identifier,
+      async (transaction) => {
+        const metadata = transaction.table.metadata;
+        const current = metadata['current-snapshot-id'];
+        const head = current === undefined ? metadata['snapshot-log']?.at(-1)?.['snapshot-id'] : current;
+        const actual = head === undefined || head === null || BigInt(head) === -1n ? null : BigInt(head);
+        const expected = this.#icebergCheckpointSnapshotId;
+        const cached = this.#table?.metadata;
+        if (
+          actual !== (expected === null ? null : BigInt(expected)) ||
+          (cached &&
+            (metadata['table-uuid'] !== cached['table-uuid'] ||
+              metadata['current-schema-id'] !== cached['current-schema-id']))
+        ) {
+          throw new TableflowError(
+            'MATERIALIZATION_FAILED',
+            'The Iceberg checkpoint changed before writing',
+            {
+              retryable: true,
+            },
+          );
+        }
+        await write(transaction);
+      },
+      { signal, retries: 0 },
+    );
   }
 
   async #refreshIcebergCheckpoint(signal?: AbortSignal): Promise<void> {

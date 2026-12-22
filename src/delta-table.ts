@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { decodeParquet, decodeParquetFile, encodeParquet } from 'iceberg-typescript/parquet';
-import type { IcebergType, Schema } from 'iceberg-typescript';
+import type { IcebergType as NativeIcebergType, Schema as NativeSchema } from 'iceberg-typescript';
+import type { IcebergType, Schema } from './schema-types.js';
 import type { WritableFileIO } from 'iceberg-typescript/storage';
 import { parseLosslessJson } from './confluent-json.js';
 import { TableflowError } from './errors.js';
@@ -297,7 +298,7 @@ function hasPartialBatchOverlap(
   return false;
 }
 
-function deltaParquetType(type: IcebergType): IcebergType {
+function deltaParquetType(type: IcebergType): NativeIcebergType {
   if (typeof type === 'string') {
     return type === 'time' || type === 'timestamp_ns' || type === 'timestamptz_ns'
       ? 'long'
@@ -325,10 +326,12 @@ function deltaParquetType(type: IcebergType): IcebergType {
   };
 }
 
-function deltaParquetSchema(schema: Schema): Schema {
+function deltaParquetSchema(schema: Schema): NativeSchema {
+  const { 'identifier-field-ids': identifiers, ...rest } = schema;
   return {
-    ...schema,
+    ...rest,
     fields: schema.fields.map((field) => ({ ...field, type: deltaParquetType(field.type) })),
+    ...(identifiers !== undefined && { 'identifier-field-ids': [...identifiers] }),
   };
 }
 

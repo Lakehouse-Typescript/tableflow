@@ -10,9 +10,7 @@ import test from 'node:test';
 import { KafkaClient } from 'kafka-platform/client';
 import { TableflowMaterializer } from '../dist/materializer.js';
 
-const localRegistryCli = fileURLToPath(
-  new URL('../../kafka-platform/dist/schema-registry/bin/schema-registry.js', import.meta.url),
-);
+const localRegistryCli = fileURLToPath(new URL('../node_modules/.bin/schema-registry', import.meta.url));
 const registryCli = process.env.SCHEMA_REGISTRY_CLI
   ? resolve(process.env.SCHEMA_REGISTRY_CLI)
   : localRegistryCli;
@@ -93,7 +91,9 @@ async function waitForRegistry(baseUrl, child) {
     stderr += error.message;
   });
   for (let attempt = 0; attempt < 200; attempt += 1) {
-    if (child.exitCode !== null) throw new Error(`Schema Registry exited early: ${stderr}`);
+    if (child.exitCode !== null || child.signalCode !== null) {
+      throw new Error(`Schema Registry exited early: ${stderr}`);
+    }
     try {
       const response = await fetch(`${baseUrl}/subjects`);
       if (response.ok) return;
@@ -118,11 +118,15 @@ async function registryRequest(baseUrl, path, body) {
 }
 
 test(
-  'Tableflow evolves its Delta schema against a live Kafka Platform registry',
+  'Tableflow evolves its Delta schema against a live Schema Registry',
   {
-    skip: !existsSync(registryCli) && 'Build Kafka Platform to run the live registry integration',
+    skip:
+      !process.env.SCHEMA_REGISTRY_CLI && !existsSync(localRegistryCli)
+        ? 'Set SCHEMA_REGISTRY_CLI to run this check'
+        : false,
   },
   async (t) => {
+    assert.ok(existsSync(registryCli), 'Set SCHEMA_REGISTRY_CLI to the registry command');
     const port = await availablePort();
     const registryProcess = spawn(process.execPath, [registryCli], {
       env: {
@@ -134,11 +138,12 @@ test(
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     t.after(async () => {
-      if (registryProcess.exitCode !== null) return;
+      if (registryProcess.exitCode !== null || registryProcess.signalCode !== null || !registryProcess.pid)
+        return;
       const exited = once(registryProcess, 'exit');
       registryProcess.kill('SIGTERM');
-      await Promise.race([exited, delay(5_000)]);
-      if (registryProcess.exitCode === null) {
+      await Promise.race([exited, delay(5_000, undefined, { ref: false })]);
+      if (registryProcess.exitCode === null && registryProcess.signalCode === null) {
         registryProcess.kill('SIGKILL');
         await exited;
       }

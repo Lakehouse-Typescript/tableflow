@@ -269,10 +269,10 @@ test('normalizes named records, exact decimals, UUIDs, temporal units, and Maps'
   };
   const result = normalizeAvroRecord(
     {
-      address: { city: 'Berlin' },
-      billing: { city: 'Paris' },
-      addresses: [{ city: 'Rome' }],
-      labels: new Map([['home', { city: 'Oslo' }]]),
+      address: { city: 'City02' },
+      billing: { city: 'City12' },
+      addresses: [{ city: 'City13' }],
+      labels: new Map([['home', { city: 'City11' }]]),
       amount: Uint8Array.of(0x04, 0xd2),
       zero: new Uint8Array(),
       time: 15,
@@ -284,10 +284,10 @@ test('normalizes named records, exact decimals, UUIDs, temporal units, and Maps'
     },
     schema,
   );
-  assert.deepEqual(result.address, { city: 'Berlin' });
-  assert.deepEqual(result.billing, { city: 'Paris' });
-  assert.deepEqual(result.addresses, [{ city: 'Rome' }]);
-  assert.deepEqual(result.labels, { home: { city: 'Oslo' } });
+  assert.deepEqual(result.address, { city: 'City02' });
+  assert.deepEqual(result.billing, { city: 'City12' });
+  assert.deepEqual(result.addresses, [{ city: 'City13' }]);
+  assert.deepEqual(result.labels, { home: { city: 'City11' } });
   assert.equal(result.amount, '12.34');
   assert.equal(result.zero, '0');
   assert.equal(result.time, 15_000n);

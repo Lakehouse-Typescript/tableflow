@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { SchemaRegistryClient } from '../dist/schema-registry-client.js';
+import { SchemaRegistryClient, SchemaRegistrySchemaNotFoundError } from '../dist/schema-registry-client.js';
 
 function response(value, status = 200) {
   return new Response(typeof value === 'string' ? value : JSON.stringify(value), {
@@ -27,6 +27,39 @@ function clientFor(values, options = {}) {
   });
   return { client, requests };
 }
+
+test('distinguishes a missing schema ID from other 404 responses', async () => {
+  const { client } = clientFor(
+    [
+      response({ error_code: 40403, message: 'Schema not found' }, 404),
+      response({ error_code: 40401, message: 'Subject not found' }, 404),
+      response('Proxy not found', 404),
+    ],
+    { maxRetries: 0 },
+  );
+  await assert.rejects(
+    client.getVersionsById(99),
+    (error) => error instanceof SchemaRegistrySchemaNotFoundError && error.status === 404,
+  );
+  for (let index = 0; index < 2; index += 1) {
+    await assert.rejects(
+      client.getSchemaById(99),
+      (error) =>
+        error.code === 'SCHEMA_REGISTRY_NOT_FOUND' && !(error instanceof SchemaRegistrySchemaNotFoundError),
+    );
+  }
+});
+
+test('checks a candidate against a subject version', async () => {
+  const { client, requests } = clientFor([{ is_compatible: false }, { is_compatible: 'yes' }]);
+  const schema = { schema: '{"type":"string"}', schemaType: 'JSON', id: 9, version: 2, subject: 'orders' };
+  assert.equal(await client.checkCompatibility('orders/value', 1, schema), false);
+  assert.equal(requests[0].url.pathname, '/compatibility/subjects/orders%2Fvalue/versions/1');
+  assert.equal(requests[0].init.method, 'POST');
+  assert.deepEqual(JSON.parse(requests[0].init.body), { schema: schema.schema, schemaType: 'JSON' });
+  await assert.rejects(client.checkCompatibility('orders', 1, schema), { code: 'SCHEMA_REGISTRY_INVALID' });
+  await assert.rejects(client.checkCompatibility('orders', 0, schema), { code: 'INVALID_CONFIG' });
+});
 
 test('validates client credentials and returns Schema Registry schemas', async () => {
   assert.throws(() => new SchemaRegistryClient({ baseUrl: ' ' }), { code: 'INVALID_CONFIG' });

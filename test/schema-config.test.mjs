@@ -16,7 +16,7 @@ function config(overrides = {}) {
   return {
     kafka: { brokers: ['localhost:9092'], topic: 'orders', groupId: 'tableflow' },
     schemaRegistry: { baseUrl: 'http://localhost:8081' },
-    catalog: { url: 'http://localhost:8181/v1' },
+    ...(overrides.table?.format === 'DELTA' ? {} : { catalog: { url: 'http://localhost:8181/v1' } }),
     table: { namespace: ['kafka'] },
     ...overrides,
   };
@@ -37,9 +37,11 @@ test('validates Iceberg and Delta materializer configurations', () => {
     table: { namespace: ['kafka'], name: 'orders', writeMode: 'UPSERT', format: 'ICEBERG' },
     wireFormat: { key: 'RAW', value: 'AUTO' },
     schemaSubjects: { key: 'orders-key', value: 'orders-value' },
-    consumer: { fetchMaxWaitMs: 10 },
+    consumer: { fetchMaxWaitMs: 10, maxPollRecords: 100, maxPollIntervalMs: 60_000 },
   });
   assert.strictEqual(validateConfig(configured), configured);
+  const immediateBatch = config({ table: { namespace: ['kafka'], batch: { maxWaitMs: 0 } } });
+  assert.strictEqual(validateConfig(immediateBatch), immediateBatch);
   const delta = config({
     table: { namespace: ['kafka'], format: 'DELTA' },
     delta: { location: 'file:///tmp/orders', allowLocalFileIO: true },
@@ -50,6 +52,51 @@ test('validates Iceberg and Delta materializer configurations', () => {
     delta: { location: 's3://warehouse/orders', fileIO: {} },
   });
   assert.strictEqual(validateConfig(withAdapter), withAdapter);
+});
+
+test('validates the stall reporting interval', () => {
+  for (const stallTimeoutMs of [0, 1, 2_147_483_647]) {
+    assert.equal(validateConfig(config({ stallTimeoutMs })).stallTimeoutMs, stallTimeoutMs);
+  }
+  for (const stallTimeoutMs of [-1, 1.5, 2_147_483_648]) {
+    assert.throws(() => validateConfig(config({ stallTimeoutMs })), {
+      code: 'INVALID_CONFIG',
+      message: /stallTimeoutMs/u,
+    });
+  }
+});
+
+test('validates the buffered record limit', () => {
+  for (const maxBufferedBytes of [1, 256 * 1024 * 1024]) {
+    assert.equal(validateConfig(config({ maxBufferedBytes })).maxBufferedBytes, maxBufferedBytes);
+  }
+  for (const maxBufferedBytes of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => validateConfig(config({ maxBufferedBytes })), {
+      code: 'INVALID_CONFIG',
+      message: /maxBufferedBytes/u,
+    });
+  }
+});
+
+test('requires configuration for only the selected table format', () => {
+  const delta = { location: 'file:///tmp/orders', allowLocalFileIO: true };
+  for (const table of [{ namespace: ['kafka'] }, { namespace: ['kafka'], format: 'ICEBERG' }]) {
+    assert.throws(() => validateConfig(config({ table, delta })), {
+      code: 'INVALID_CONFIG',
+      message: /Delta configuration requires table.format DELTA/u,
+    });
+  }
+  assert.throws(
+    () =>
+      validateConfig(
+        config({
+          table: { namespace: ['kafka'], format: 'DELTA' },
+          delta,
+          catalog: { url: 'http://localhost:8181/v1' },
+        }),
+      ),
+    { code: 'INVALID_CONFIG', message: /Iceberg catalog configuration requires table.format ICEBERG/u },
+  );
 });
 
 test('rejects every invalid top-level materializer configuration', () => {
@@ -92,6 +139,7 @@ test('validates optional consumer, schema, wire format, and table settings', () 
       namespace: ['kafka'],
       writeMode: 'UPSERT',
       recordFailureStrategy: 'SKIP',
+      icebergMergeOnRead: true,
       allowUncheckpointedExistingTable: false,
       metadataColumnNamingScheme: 'DEFAULT',
     },
@@ -107,12 +155,12 @@ test('validates optional consumer, schema, wire format, and table settings', () 
       /autoOffsetReset/u,
     ],
     [config({ consumer: null }), /Consumer options/u],
-    [config({ consumer: { maxPollRecords: 10 } }), /Unknown configuration key 'consumer.maxPollRecords'/u],
+    [config({ consumer: { unknownOption: 10 } }), /Unknown configuration key 'consumer.unknownOption'/u],
     [config({ consumer: { autoCommitIntervalMs: 10 } }), /autoCommitIntervalMs/u],
     [config({ schemaRegistry: { baseUrl: 'http://registry', timeoutMs: 0 } }), /timeout/u],
     [config({ table: { namespace: ['kafka'], batch: null } }), /table.batch must be an object/u],
     [config({ table: { namespace: ['kafka'], batch: { maxRecords: 0 } } }), /maxRecords/u],
-    [config({ table: { namespace: ['kafka'], batch: { maxWaitMs: 0 } } }), /maxWaitMs/u],
+    [config({ table: { namespace: ['kafka'], batch: { maxWaitMs: -1 } } }), /maxWaitMs/u],
     [config({ schemaRegistry: { baseUrl: 'http://registry', maxRetries: 11 } }), /maxRetries/u],
     [
       config({ schemaRegistry: { baseUrl: 'http://registry', latestSchemaCacheMs: -1 } }),
@@ -125,6 +173,16 @@ test('validates optional consumer, schema, wire format, and table settings', () 
     [config({ schemaSubjects: { other: 'subject' } }), /Unknown Schema Registry subject role/u],
     [config({ table: null }), /namespace/u],
     [config({ table: { namespace: ['kafka'], recordFailureStrategy: 'RETRY' } }), /Record failure strategy/u],
+    [config({ table: { namespace: ['kafka'], icebergMergeOnRead: 'yes' } }), /icebergMergeOnRead/u],
+    [config({ table: { namespace: ['kafka'], icebergMergeOnRead: true } }), /Iceberg UPSERT/u],
+    [
+      config({
+        table: { namespace: ['kafka'], format: 'DELTA', writeMode: 'UPSERT', icebergMergeOnRead: true },
+        catalog: undefined,
+        delta: { location: 'file:///tmp/orders', allowLocalFileIO: true },
+      }),
+      /Iceberg UPSERT/u,
+    ],
     [
       config({ table: { namespace: ['kafka'], allowUncheckpointedExistingTable: 'yes' } }),
       /allowUncheckpointedExistingTable/u,

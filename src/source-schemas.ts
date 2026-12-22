@@ -1,6 +1,8 @@
-import type { FieldDefinition, Schema } from 'iceberg-typescript';
+import type { FieldDefinition } from 'iceberg-typescript';
+import { expandAvroReferences, type AvroReferenceDefinition } from './avro-references.js';
+import type { Schema } from './schema-types.js';
 import type { TableflowMaterializerConfig } from './config.js';
-import { SchemaRegistryClient } from './schema-registry-client.js';
+import { SchemaRegistryClient, SchemaRegistrySchemaNotFoundError } from './schema-registry-client.js';
 import type {
   LatestSchemaResponse,
   SchemaLookupResponse,
@@ -12,6 +14,7 @@ import { decodeConfluentJson, parseLosslessJson } from './confluent-json.js';
 import type { JsonSchemaReference, JsonSchemaValidator } from './json-schema.js';
 import { confluentSchemaId, decodeConfluentAvro, hasConfluentSchemaId } from './confluent-avro.js';
 import { TableflowError } from './errors.js';
+import { inferJsonSchema } from './json-inference.js';
 import { BoundedMap } from './bounded-map.js';
 import {
   compileJsonSchemaValidator,
@@ -74,87 +77,15 @@ function recordValue(value: unknown, label: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-interface AvroReferenceDefinition {
-  name: string;
-  schema: unknown;
-}
-
-function avroDefinitionName(schema: Record<string, unknown>): string | undefined {
-  if (typeof schema['name'] !== 'string' || !schema['name']) return undefined;
-  const name = schema['name'];
-  if (name.includes('.')) return name;
-  return typeof schema['namespace'] === 'string' && schema['namespace']
-    ? `${schema['namespace']}.${name}`
-    : name;
-}
-
-function expandAvroReferences(schema: unknown, references: readonly AvroReferenceDefinition[]): unknown {
-  const names = new Map<string, AvroReferenceDefinition>();
-  const ambiguousShortNames = new Set<string>();
-  for (const reference of references) {
-    names.set(reference.name, reference);
-    if (
-      typeof reference.schema === 'object' &&
-      reference.schema !== null &&
-      !Array.isArray(reference.schema)
-    ) {
-      const definition = reference.schema as Record<string, unknown>;
-      const fullName = avroDefinitionName(definition);
-      if (fullName) names.set(fullName, reference);
-      const shortName =
-        typeof definition['name'] === 'string' ? definition['name'].split('.').at(-1)! : undefined;
-      if (shortName) {
-        if (names.has(shortName) && names.get(shortName) !== reference) {
-          ambiguousShortNames.add(shortName);
-        } else {
-          names.set(shortName, reference);
-        }
-      }
-    }
+function rethrowSchemaIdFailure(cause: unknown, schemaId: number): never {
+  if (cause instanceof SchemaRegistrySchemaNotFoundError) {
+    throw new TableflowError(
+      'KAFKA_RECORD_INVALID',
+      `Kafka record references unregistered Schema Registry ID ${schemaId}`,
+      { cause },
+    );
   }
-  for (const shortName of ambiguousShortNames) names.delete(shortName);
-
-  const inserted = new Set<string>();
-  const expand = (input: unknown, namespace = ''): unknown => {
-    if (typeof input === 'string') {
-      const fullName = input.includes('.') || !namespace ? input : `${namespace}.${input}`;
-      const reference = names.get(fullName) ?? (fullName === input ? names.get(input) : undefined);
-      if (!reference) return input;
-      if (inserted.has(reference.name)) return input;
-      inserted.add(reference.name);
-      const referenced = reference.schema as Record<string, unknown>;
-      const childName = avroDefinitionName(referenced);
-      const childNamespace = childName?.includes('.')
-        ? childName.slice(0, childName.lastIndexOf('.'))
-        : namespace;
-      return expand(reference.schema, childNamespace);
-    }
-    if (Array.isArray(input)) return input.map((item) => expand(item, namespace));
-    if (typeof input !== 'object' || input === null) return input;
-
-    const source = input as Record<string, unknown>;
-    const fullName = avroDefinitionName(source);
-    const childNamespace = fullName?.includes('.')
-      ? fullName.slice(0, fullName.lastIndexOf('.'))
-      : typeof source['namespace'] === 'string'
-        ? source['namespace']
-        : namespace;
-    const result: Record<string, unknown> = { ...source };
-    if (Array.isArray(source['fields'])) {
-      result['fields'] = source['fields'].map((rawField) => {
-        if (typeof rawField !== 'object' || rawField === null || Array.isArray(rawField)) return rawField;
-        const field = rawField as Record<string, unknown>;
-        return { ...field, type: expand(field['type'], childNamespace) };
-      });
-    }
-    if (source['items'] !== undefined) result['items'] = expand(source['items'], childNamespace);
-    if (source['values'] !== undefined) result['values'] = expand(source['values'], childNamespace);
-    if (typeof source['type'] === 'object' && source['type'] !== null) {
-      result['type'] = expand(source['type'], childNamespace);
-    }
-    return result;
-  };
-  return expand(schema);
+  throw cause;
 }
 
 export function schemaIsRecord(
@@ -196,15 +127,118 @@ function evolutionSchemaFor(
 }
 
 export class SourceSchemas {
+  readonly #inline = new Map<'key' | 'value', CachedSchema>();
   readonly #schemaCache = new BoundedMap<number, CachedSchema>(256);
   readonly #schemaVersionCache = new BoundedMap<string, number>(1024);
   readonly #schemaHistoryCache = new BoundedMap<string, BoundedMap<number, ResolvedSourceSchema>>(64);
+  readonly #compatibilityChecks = new BoundedMap<string, number>(256);
   readonly #schemaEvolution = new SchemaEvolutionTracker();
 
   constructor(
     readonly config: TableflowMaterializerConfig,
-    readonly registry: SchemaRegistryClient,
-  ) {}
+    readonly registry: SchemaRegistryClient | undefined,
+  ) {
+    for (const role of ['key', 'value'] as const) {
+      const source = config.sourceSchemas?.[role];
+      if (!source) continue;
+      const input = source.type === 'JSON' ? source.schema : inferJsonSchema(source.samples);
+      let text: string;
+      let parsed: unknown;
+      try {
+        text = JSON.stringify(input);
+        parsed = parseLosslessJson(text, { preserveNumberLexemes: true });
+      } catch (cause) {
+        throw new TableflowError('INVALID_CONFIG', `sourceSchemas.${role} must contain a JSON Schema`, {
+          cause,
+        });
+      }
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+        throw new TableflowError(
+          'SCHEMA_UNSUPPORTED',
+          `sourceSchemas.${role} must describe a JSON object with properties`,
+        );
+      }
+      const schemaRecord = parsed as Record<string, unknown>;
+      const validateJson = compileJsonSchemaValidator(schemaRecord);
+      const schema = resolveJsonSchemaReferences(schemaRecord);
+      if (!schemaIsRecord('JSON', schema)) {
+        throw new TableflowError(
+          'SCHEMA_UNSUPPORTED',
+          `sourceSchemas.${role} must describe a JSON object with properties`,
+        );
+      }
+      this.#inline.set(role, { text, schemaType: 'JSON', schema, validateJson });
+    }
+  }
+
+  get #registry(): SchemaRegistryClient {
+    if (!this.registry) throw new TableflowError('INVALID_CONFIG', 'Configure a Schema Registry URL');
+    return this.registry;
+  }
+
+  decodeAvailable(
+    input: Uint8Array,
+    role: 'key' | 'value',
+    latestSchemas: Map<string, LatestSchemaResponse>,
+    signal?: AbortSignal,
+  ): DecodedValue | undefined | Promise<DecodedValue | undefined> {
+    const subject = this.config.schemaSubjects?.[role] ?? `${this.config.kafka.topic}-${role}`;
+    const inline = this.#inline.get(role);
+    if (inline) return this.#decodeInline(input, role, subject, inline);
+
+    const wireFormat = this.config.wireFormat?.[role] ?? 'AUTO';
+    const framed = wireFormat === 'CONFLUENT' || (wireFormat === 'AUTO' && hasConfluentSchemaId(input));
+    const latest = framed ? undefined : latestSchemas.get(subject);
+    const schemaId = framed ? confluentSchemaId(input) : latest?.id;
+    if (schemaId !== undefined) {
+      const cached = this.#schemaCache.get(schemaId);
+      const version = latest?.version ?? this.#schemaVersionCache.get(`${subject}\u0000${schemaId}`);
+      if (cached && version !== undefined) {
+        return this.#decodeSchema(input, role, subject, schemaId, version, cached, framed);
+      }
+    }
+    return this.decode(input, role, latestSchemas, signal);
+  }
+
+  tryDecodeAvailable(
+    input: Uint8Array,
+    role: 'key' | 'value',
+    latestSchemas: Map<string, LatestSchemaResponse>,
+    signal?: AbortSignal,
+  ): DecodedValue | undefined | Promise<DecodedValue | undefined> {
+    const wireFormat = this.config.wireFormat?.[role] ?? 'AUTO';
+    if (this.#inline.has(role) || wireFormat === 'RAW' || wireFormat === 'CONFLUENT') {
+      return this.decodeAvailable(input, role, latestSchemas, signal);
+    }
+    if (!this.registry || !hasConfluentSchemaId(input)) return undefined;
+    return this.decodeAvailable(input, role, latestSchemas, signal);
+  }
+
+  #decodeInline(
+    input: Uint8Array,
+    role: 'key' | 'value',
+    subject: string,
+    inline: CachedSchema,
+  ): DecodedValue {
+    const schema = inline.schema!;
+    const evolutionSchema = evolutionSchemaFor(inline, role)!;
+    const { value } = decodeConfluentJson(input, inline.text, false, {
+      schema,
+      ...(inline.validateJson && { validate: inline.validateJson }),
+    });
+    this.#schemaEvolution.observe(role, `inline:${subject}`, 1, evolutionSchema);
+    return {
+      role,
+      subject: `inline:${subject}`,
+      schemaId: role === 'key' ? -1 : -2,
+      version: 1,
+      schema,
+      evolutionSchema,
+      text: inline.text,
+      schemaType: 'JSON',
+      value: recordValue(value, `Kafka ${role}`),
+    };
+  }
 
   async decode(
     input: Uint8Array,
@@ -213,6 +247,8 @@ export class SourceSchemas {
     signal?: AbortSignal,
   ): Promise<DecodedValue | undefined> {
     const subject = this.config.schemaSubjects?.[role] ?? `${this.config.kafka.topic}-${role}`;
+    const inline = this.#inline.get(role);
+    if (inline) return this.#decodeInline(input, role, subject, inline);
     const wireFormat = this.config.wireFormat?.[role] ?? 'AUTO';
     const framed = wireFormat === 'CONFLUENT' || (wireFormat === 'AUTO' && hasConfluentSchemaId(input));
     if (wireFormat === 'AUTO' && framed) {
@@ -224,6 +260,18 @@ export class SourceSchemas {
       ? await this.#loadSchema(schemaId, signal)
       : await this.#loadSchemaResponse(schemaId, latest!, signal);
     const version = latest?.version ?? (await this.#schemaVersion(schemaId, subject, signal));
+    return this.#decodeSchema(input, role, subject, schemaId, version, cached, framed);
+  }
+
+  #decodeSchema(
+    input: Uint8Array,
+    role: 'key' | 'value',
+    subject: string,
+    schemaId: number,
+    version: number,
+    cached: CachedSchema,
+    framed: boolean,
+  ): DecodedValue | undefined {
     if (role === 'value' && cached.schemaType === 'AVRO' && cached.schema?.['type'] !== 'record') {
       throw new TableflowError('SCHEMA_UNSUPPORTED', 'Kafka value schema must be an Avro record');
     }
@@ -291,9 +339,10 @@ export class SourceSchemas {
     signal?: AbortSignal,
   ): Promise<DecodedValue | undefined> {
     const wireFormat = this.config.wireFormat?.[role] ?? 'AUTO';
-    if (wireFormat === 'RAW' || wireFormat === 'CONFLUENT') {
+    if (this.#inline.has(role) || wireFormat === 'RAW' || wireFormat === 'CONFLUENT') {
       return this.decode(input, role, latestSchemas, signal);
     }
+    if (!this.registry) return undefined;
     if (!hasConfluentSchemaId(input)) return undefined;
     return this.decode(input, role, latestSchemas, signal);
   }
@@ -305,7 +354,7 @@ export class SourceSchemas {
   ): Promise<LatestSchemaResponse> {
     const cached = cache.get(subject);
     if (cached) return cached;
-    const latest = await this.registry.getLatestSchemaBySubject(subject, signal);
+    const latest = await this.#registry.getLatestSchemaBySubject(subject, signal);
     cache.set(subject, latest);
     return latest;
   }
@@ -367,9 +416,15 @@ export class SourceSchemas {
     let latestKey: SourceSchema | undefined;
     let latestValue: SourceSchema | undefined;
     for (const source of sources) {
+      if (this.#inline.has(source.role)) {
+        const resolved = this.#resolvedSchemaForDecoded(source).source;
+        if (source.role === 'key') latestKey = resolved;
+        else latestValue = resolved;
+        continue;
+      }
       let latest = await this.#latestSchemaForSubject(source.subject, latestSchemas, signal);
       if (source.version > latest.version) {
-        latest = await this.registry.getLatestSchemaBySubject(source.subject, signal, { refresh: true });
+        latest = await this.#registry.getLatestSchemaBySubject(source.subject, signal, { refresh: true });
         latestSchemas.set(source.subject, latest);
       }
       if (source.version > latest.version) {
@@ -393,7 +448,7 @@ export class SourceSchemas {
         const previousVersion = source.version - 1;
         let previous = history.get(previousVersion);
         if (!previous) {
-          const response = await this.registry.getSchemaBySubjectVersion(
+          const response = await this.#registry.getSchemaBySubjectVersion(
             source.subject,
             previousVersion,
             signal,
@@ -423,12 +478,13 @@ export class SourceSchemas {
           latestSource.evolutionSchema,
           source.protobufMessageName,
         );
+        await this.#assertRegistryCompatibility(source.subject, source.version, latest, signal);
       }
       if (source.version < latest.version) {
         hasOlderSource = true;
         const versions =
           subjectVersions.get(source.subject) ??
-          (await this.registry.getVersionsBySubject(source.subject, signal));
+          (await this.#registry.getVersionsBySubject(source.subject, signal));
         subjectVersions.set(source.subject, versions);
         const historyStart = Math.max(1, source.version - 1);
         const expectedCount = latest.version - historyStart + 1;
@@ -453,7 +509,7 @@ export class SourceSchemas {
               const response: SchemaSubjectVersionResponse =
                 version === latest.version
                   ? latest
-                  : await this.registry.getSchemaBySubjectVersion(source.subject, version, signal);
+                  : await this.#registry.getSchemaBySubjectVersion(source.subject, version, signal);
               const cached = await this.#loadSchemaResponse(response.id, response, signal);
               resolved = this.#resolvedSchemaFromCache(source.role, cached, source.protobufMessageName);
             } catch (cause) {
@@ -488,6 +544,14 @@ export class SourceSchemas {
               resolved.evolutionSchema,
               source.protobufMessageName,
             );
+            if (version > historyStart) {
+              await this.#assertRegistryCompatibility(
+                source.subject,
+                version,
+                version === latest.version ? latest : undefined,
+                signal,
+              );
+            }
           } catch (cause) {
             if (
               version <= source.version ||
@@ -530,11 +594,32 @@ export class SourceSchemas {
     return { targetSchema: latestSchema };
   }
 
+  async #assertRegistryCompatibility(
+    subject: string,
+    version: number,
+    candidate: SchemaLookupResponse | undefined,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const key = JSON.stringify([subject, version]);
+    if ((this.#compatibilityChecks.get(key) ?? 0) > Date.now()) return;
+    const schema = candidate ?? (await this.#registry.getSchemaBySubjectVersion(subject, version, signal));
+    const compatible = await this.#registry.checkCompatibility(subject, version - 1, schema, signal);
+    if (!compatible) {
+      throw new TableflowError(
+        'SCHEMA_EVOLUTION_REQUIRED',
+        `Schema Registry rejected version ${version} of subject '${subject}' against version ${version - 1}`,
+      );
+    }
+    this.#compatibilityChecks.set(key, Date.now() + 30_000);
+  }
+
   async #schemaVersion(schemaId: number, subject: string, signal?: AbortSignal): Promise<number> {
     const cacheKey = `${subject}\u0000${schemaId}`;
     const cached = this.#schemaVersionCache.get(cacheKey);
     if (cached !== undefined) return cached;
-    const versions = await this.registry.getVersionsById(schemaId, signal);
+    const versions = await this.#registry
+      .getVersionsById(schemaId, signal)
+      .catch((cause: unknown) => rethrowSchemaIdFailure(cause, schemaId));
     const matches = versions.filter((entry) => entry.subject === subject);
     const version = matches.reduce<number | undefined>(
       (latest, entry) => (latest === undefined || entry.version > latest ? entry.version : latest),
@@ -553,7 +638,9 @@ export class SourceSchemas {
   async #loadSchema(schemaId: number, signal?: AbortSignal): Promise<CachedSchema> {
     const cached = this.#schemaCache.get(schemaId);
     if (cached) return cached;
-    const response: SchemaLookupResponse = await this.registry.getSchemaById(schemaId, signal);
+    const response: SchemaLookupResponse = await this.#registry
+      .getSchemaById(schemaId, signal)
+      .catch((cause: unknown) => rethrowSchemaIdFailure(cause, schemaId));
     return this.#loadSchemaResponse(schemaId, response, signal);
   }
 
@@ -574,7 +661,7 @@ export class SourceSchemas {
           const referenceKey = `${reference.subject}\u0000${reference.version}`;
           if (referencesSeen.has(referenceKey)) continue;
           referencesSeen.add(referenceKey);
-          const referenced = await this.registry.getSchemaBySubjectVersion(
+          const referenced = await this.#registry.getSchemaBySubjectVersion(
             reference.subject,
             reference.version,
             signal,
@@ -610,7 +697,7 @@ export class SourceSchemas {
           const referenceKey = `${reference.subject}\u0000${reference.version}`;
           if (referencesSeen.has(referenceKey)) continue;
           referencesSeen.add(referenceKey);
-          const referenced = await this.registry.getSchemaBySubjectVersion(
+          const referenced = await this.#registry.getSchemaBySubjectVersion(
             reference.subject,
             reference.version,
             signal,
@@ -717,7 +804,7 @@ export class SourceSchemas {
       const schemaKey = `${reference.subject}\u0000${reference.version}`;
       let referenced = loadedSchemas.get(schemaKey);
       if (!referenced) {
-        referenced = await this.registry.getSchemaBySubjectVersion(
+        referenced = await this.#registry.getSchemaBySubjectVersion(
           reference.subject,
           reference.version,
           signal,

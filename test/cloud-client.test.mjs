@@ -200,6 +200,74 @@ test('resolves query-only pagination links against the list endpoint', async () 
   assert.equal(requests[1].url.searchParams.get('page_token'), 'next');
 });
 
+test('preserves caller filters when pagination links contain only a token', async () => {
+  const { client, requests } = createClient((_url, _init, count) =>
+    jsonResponse({
+      data: [{ id: count }],
+      metadata: count % 2 === 1 ? { next: '?page_token=next&sort=name' } : {},
+    }),
+  );
+  await client.listAllRegions({ cloud: 'AWS', pageSize: 20 });
+  await client.listAllTopics({
+    environment: 'env-1',
+    kafkaCluster: 'lkc-1',
+    tableFormats: ['ICEBERG', 'DELTA'],
+  });
+  await client.listAllCatalogIntegrations({ environment: 'env-1', kafkaCluster: 'lkc-1' });
+
+  const [, region, , topic, , catalog] = requests.map(({ url }) => url.searchParams);
+  assert.equal(region.get('cloud'), 'AWS');
+  assert.equal(region.get('page_size'), null);
+  assert.equal(topic.get('environment'), 'env-1');
+  assert.equal(topic.get('spec.kafka_cluster'), 'lkc-1');
+  assert.deepEqual(topic.getAll('spec.table_formats'), ['ICEBERG', 'DELTA']);
+  assert.equal(catalog.get('environment'), 'env-1');
+  assert.equal(catalog.get('spec.kafka_cluster'), 'lkc-1');
+  for (const query of [region, topic, catalog]) {
+    assert.equal(query.get('page_token'), 'next');
+    assert.equal(query.get('sort'), 'name');
+  }
+});
+
+test('rejects pagination links that change caller filters', async () => {
+  for (const [next, key] of [
+    ['?page_token=next&environment=other', 'environment'],
+    ['?page_token=next&spec.kafka_cluster=other', 'spec.kafka_cluster'],
+    ['?page_token=next&spec.table_formats=DELTA', 'spec.table_formats'],
+  ]) {
+    const { client, requests } = createClient(() => jsonResponse({ data: [], metadata: { next } }));
+    await assert.rejects(
+      client.listAllTopics({ environment: 'env-1', kafkaCluster: 'lkc-1', tableFormats: ['ICEBERG'] }),
+      new RegExp(`changed the '${key}' filter`, 'u'),
+    );
+    assert.equal(requests.length, 1);
+  }
+
+  const { client } = createClient(() =>
+    jsonResponse({ data: [], metadata: { next: '?cloud=GCP&page_token=next' } }),
+  );
+  await assert.rejects(client.listAllRegions({ cloud: 'AWS' }), /changed the 'cloud' filter/u);
+});
+
+test('accepts pagination filters in a different order', async () => {
+  const { client, requests } = createClient((_url, _init, count) =>
+    jsonResponse({
+      data: [],
+      metadata:
+        count === 1
+          ? { next: '?page_token=next&spec.table_formats=DELTA&spec.table_formats=ICEBERG&environment=env-1' }
+          : {},
+    }),
+  );
+  await client.listAllTopics({
+    environment: 'env-1',
+    kafkaCluster: 'lkc-1',
+    tableFormats: ['ICEBERG', 'DELTA'],
+  });
+  assert.deepEqual(requests[1].url.searchParams.getAll('spec.table_formats'), ['DELTA', 'ICEBERG']);
+  assert.equal(requests[1].url.searchParams.get('spec.kafka_cluster'), 'lkc-1');
+});
+
 test('rejects pagination links that point outside the configured API origin', async () => {
   const { client } = createClient(() =>
     jsonResponse({

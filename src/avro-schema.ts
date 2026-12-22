@@ -1,5 +1,6 @@
 import { defineSchema } from 'iceberg-typescript';
-import type { FieldDefinition, Schema, TypeDefinition } from 'iceberg-typescript';
+import type { FieldDefinition, TypeDefinition } from 'iceberg-typescript';
+import type { Schema } from './schema-types.js';
 import { TableflowError } from './errors.js';
 import { getRecordValue, setRecordValue } from './record.js';
 

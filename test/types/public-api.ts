@@ -7,12 +7,36 @@ import type {
 
 type Assert<T extends true> = T;
 type IsRequired<T, K extends keyof T> = object extends Pick<T, K> ? false : true;
+type AcceptsConfig<T> = T extends TableflowMaterializerConfig ? true : false;
+type ConfigBase = {
+  kafka: { brokers: string[]; topic: string; groupId: string };
+  table: { namespace: string[] };
+};
+type IcebergConfig = ConfigBase & { catalog: { url: string } };
+type DeltaConfig = ConfigBase & {
+  table: { format: 'DELTA' };
+  delta: { location: string; allowLocalFileIO: true };
+};
 
 export type AtomicWritesAreRequired = Assert<IsRequired<DeltaFileIO, 'writeIfAbsent'>>;
 export type RetryHasError = Assert<
   Extract<TableflowMaterializerEvent, { type: 'retry' }> extends { error: unknown; delayMs: number }
     ? true
     : false
+>;
+export type DefaultIsIceberg = Assert<AcceptsConfig<IcebergConfig>>;
+export type DeltaWithLocalStorageIsValid = Assert<AcceptsConfig<DeltaConfig>>;
+export type DeltaNeedsStorage = Assert<
+  AcceptsConfig<ConfigBase & { table: { format: 'DELTA' }; delta: { location: string } }> extends false
+    ? true
+    : false
+>;
+export type IcebergNeedsCatalog = Assert<AcceptsConfig<ConfigBase> extends false ? true : false>;
+export type RejectsBothBackends = Assert<
+  AcceptsConfig<DeltaConfig & { catalog: { url: string } }> extends false ? true : false
+>;
+export type DeltaWithAdapterIsValid = Assert<
+  AcceptsConfig<ConfigBase & { table: { format: 'DELTA' }; delta: { location: string; fileIO: DeltaFileIO } }>
 >;
 
 export const config = {

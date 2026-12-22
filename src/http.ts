@@ -1,6 +1,7 @@
+import { HttpRedirectError } from './error-definitions.js';
 export const MAX_TIMER_MS = 2_147_483_647;
 
-export class HttpRedirectError extends Error {}
+export { HttpRedirectError } from './error-definitions.js';
 
 export function isPermanentConnectionFailure(cause: unknown): boolean {
   const seen = new Set<unknown>();

@@ -30,6 +30,10 @@
     "tableflow": "dist/cli.js"
   },
   "exports": {
+    "./errors": {
+      "types": "./dist/error-catalog.d.ts",
+      "default": "./dist/error-catalog.js"
+    },
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
@@ -38,20 +42,26 @@
   "files": [
     "dist/",
     "docs/",
+    "examples/",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {
+    "test:dependencies": "node scripts/check-dependency-matrix.mjs",
+    "test:readme-installs": "node scripts/check-readme-installs.mjs",
     "build": "tsc -p tsconfig.json",
     "check:package": "node scripts/check-package.mjs",
-    "lint": "eslint src test scripts eslint.config.mjs",
+    "lint": "eslint src test scripts examples eslint.config.mjs && npm run lint:errors",
+    "lint:errors": "node scripts/check-error-contracts.mjs",
     "typecheck": "tsc -p tsconfig.test.json",
-    "format": "prettier --write src test scripts eslint.config.mjs",
-    "format:check": "prettier --check src test scripts eslint.config.mjs",
+    "format": "prettier --write src test scripts examples eslint.config.mjs",
+    "format:check": "prettier --check src test scripts examples eslint.config.mjs",
     "prepack": "npm run build",
     "test": "npm run build && npm run typecheck && node --test \"test/**/*.test.mjs\"",
     "test:integration:kafka": "npm run build && node --test test/kafka-materialization.integration.mjs",
+    "test:integration:recovery": "npm run build && node --test test/iceberg-recovery.integration.mjs",
+    "example:iceberg": "npm run build && node examples/iceberg-pipeline.mjs",
     "coverage": "npm run build && node --test --experimental-test-coverage \"--test-coverage-include=dist/*.js\" \"test/**/*.test.mjs\"",
     "start": "node dist/cli.js"
   },
@@ -59,17 +69,19 @@
     "ajv": "^8.20.0",
     "ajv-draft-04": "^1.0.0",
     "ajv-formats": "^3.0.1",
-    "avro-type": "0.1.0",
-    "iceberg-typescript": "0.7.0",
-    "kafka-platform": "0.1.0",
+    "avro-type": ">=0.1.0",
+    "iceberg-typescript": ">=0.7.0",
+    "kafka-platform": ">=0.1.0",
     "protobufjs": "8.8.1",
     "re2js": "^2.11.0"
   },
   "devDependencies": {
+    "@babel/parser": ">=7.29.21",
     "@eslint/js": "^10.0.1",
     "@types/node": "^22.20.0",
     "eslint": "^10.17.0",
     "globals": "^17.15.0",
+    "kafkajs": ">=2.2.4",
     "prettier": "^3.10.3",
     "typescript": "^5.9.3",
     "typescript-eslint": "^8.76.0"

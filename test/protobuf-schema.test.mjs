@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
   compileProtobufSchema,
@@ -35,6 +36,27 @@ import "google/protobuf/struct.proto";`;
 function compile(text = source) {
   return compileProtobufSchema([{ schema: text }]);
 }
+
+test('reads serialized Protobuf descriptors and their references', () => {
+  const fixtures = JSON.parse(
+    readFileSync(new URL('./fixtures/serialized-protobuf.json', import.meta.url), 'utf8'),
+  );
+  for (const { sources, message, value } of fixtures) {
+    const plain = compileProtobufSchema(sources.map(({ text }) => ({ schema: text })));
+    const binary = compileProtobufSchema(sources.map(({ encoded }) => ({ schema: encoded })));
+    const type = plain.root.lookupType(message);
+    const bytes = type.encode(type.fromObject(value)).finish();
+    const framed = Buffer.concat([Buffer.from([0, 0, 0, 0, 1, 0]), bytes]);
+    assert.deepEqual(
+      decodeConfluentProtobuf(framed, binary, true).value,
+      decodeConfluentProtobuf(framed, plain, true).value,
+    );
+    assert.deepEqual(
+      protobufFieldDefinitions(binary.root.lookupType(message)),
+      protobufFieldDefinitions(type),
+    );
+  }
+});
 
 test('compiles Protobuf schemas, imports, packages, and reflected field types', () => {
   const compiled = compile();
@@ -92,7 +114,7 @@ test('normalizes Protobuf values, enums, maps, messages, well-known types, and J
     tags: ['fresh', 'sale'],
     counts: { 3: 4 },
     status: 'READY',
-    address: { city: 'Berlin' },
+    address: { city: 'City02' },
     created_at: { seconds: '2', nanos: 500_000 },
     duration: { seconds: '3', nanos: 0 },
     label: { value: 'priority' },
@@ -106,7 +128,7 @@ test('normalizes Protobuf values, enums, maps, messages, well-known types, and J
   assert.deepEqual(decoded.value.tags, ['fresh', 'sale']);
   assert.deepEqual([...decoded.value.counts.entries()], [['3', 4]]);
   assert.equal(decoded.value.status, 'READY');
-  assert.deepEqual(decoded.value.address, { city: 'Berlin' });
+  assert.deepEqual(decoded.value.address, { city: 'City02' });
   assert.equal(decoded.value.created_at, 2_000_500n);
   assert.equal(decoded.value.duration, 3_000_000n);
   assert.equal(decoded.value.label, 'priority');

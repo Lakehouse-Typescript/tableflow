@@ -28,6 +28,68 @@ test('reads Confluent schema IDs from framed and unframed Avro records', () => {
   assert.equal(raw.value.id, 1n);
 });
 
+test('preserves exact Avro longs and map keys', () => {
+  const schema = JSON.stringify({
+    type: 'record',
+    name: 'Order',
+    fields: [
+      { name: 'id', type: 'long' },
+      { name: 'tags', type: { type: 'map', values: 'string' } },
+    ],
+  });
+  const bytes = Buffer.from('feffffffffffffffff0102125f5f70726f746f5f5f0a76616c756500', 'hex');
+  const { value } = decodeConfluentAvro(bytes, { schema }, false);
+  assert.equal(value.id, (1n << 63n) - 1n);
+  assert.equal(Object.hasOwn(value.tags, '__proto__'), true);
+  assert.equal(value.tags.__proto__, 'value');
+});
+
+test('decodes UTF-8 strings and map keys from a plain Kafka byte view', () => {
+  const schema = JSON.stringify({
+    type: 'record',
+    name: 'TextRecord',
+    fields: [
+      { name: 'text', type: 'string' },
+      { name: 'tags', type: { type: 'map', values: 'string' } },
+    ],
+  });
+  // Avro lengths are zigzag encoded. The key and value contain multibyte UTF-8.
+  const payload = Buffer.concat([
+    Buffer.from([12]),
+    Buffer.from('héllo'),
+    Buffer.from([2, 4]),
+    Buffer.from('é'),
+    Buffer.from([8]),
+    Buffer.from('😀'),
+    Buffer.from([0]),
+  ]);
+  const padded = new Uint8Array(payload.length + 7);
+  padded.set([0, 0, 0, 0, 42], 1);
+  padded.set(payload, 6);
+  const decoded = decodeConfluentAvro(padded.subarray(1, -1), { schema });
+  assert.equal(decoded.value.text, 'héllo');
+  assert.deepEqual(decoded.value.tags, { é: '😀' });
+});
+
+test('decodes bytes and decimals from offset Uint8Array views', () => {
+  const schema = JSON.stringify({
+    type: 'record',
+    name: 'CdcRecord',
+    fields: [
+      { name: 'payload', type: 'bytes' },
+      { name: 'amount', type: { type: 'bytes', logicalType: 'decimal', precision: 8, scale: 2 } },
+    ],
+  });
+  const bytes = Uint8Array.from([255, 0, 0, 0, 0, 42, 4, 1, 2, 4, 0x04, 0xd2, 255]);
+  const framed = decodeConfluentAvro(bytes.subarray(1, -1), { schema });
+  const raw = decodeConfluentAvro(bytes.subarray(6, -1), { schema }, false);
+  assert.equal(framed.schemaId, 42);
+  for (const { value } of [framed, raw]) {
+    assert.deepEqual([...value.payload], [1, 2]);
+    assert.deepEqual([...value.amount], [0x04, 0xd2]);
+  }
+});
+
 test('bounds compiled Avro schema caching and rejects schemas the Avro compiler cannot load', () => {
   assert.throws(
     () =>

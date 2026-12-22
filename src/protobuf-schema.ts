@@ -1,4 +1,6 @@
 import type { FieldDefinition, TypeDefinition } from 'iceberg-typescript';
+import { decodeConfluentFrame } from './confluent-frame.js';
+import { addProtobufDescriptor, isProtobufDescriptor } from './protobuf-descriptor.js';
 import protobuf from 'protobufjs';
 import type { Field, FieldBase, MapField } from 'protobufjs';
 import { TableflowError } from './errors.js';
@@ -29,7 +31,6 @@ export interface ProtobufMessageSchema {
 
 const IMPORT_LINE =
   /^\s*import\s+(?:(?:public|weak)\s+)?(["'])[^"'\r\n]+\1\s*;\s*(?:(?:\/\/[^\r\n]*)|(?:\/\*[\s\S]*?\*\/))?\s*$/gmu;
-const MAX_MESSAGE_INDEX_DEPTH = 128;
 const messageSchemas = new WeakMap<protobuf.Type, ProtobufMessageSchema>();
 
 function schemaError(message: string, cause?: unknown): TableflowError {
@@ -90,7 +91,9 @@ export function compileProtobufSchema(sources: readonly ProtobufSchemaSource[]):
   for (let index = 0; index < sources.length; index += 1) {
     const source = sources[index]!;
     try {
-      const parsed = protobuf.parse(source.schema.replace(IMPORT_LINE, ''), root, { keepCase: true });
+      const parsed = isProtobufDescriptor(source.schema)
+        ? addProtobufDescriptor(root, source.schema)
+        : protobuf.parse(source.schema.replace(IMPORT_LINE, ''), root, { keepCase: true });
       if (index === 0) {
         packageName = parsed.package;
         topLevelMessageCount = namespaceAt(root, packageName).nestedArray.filter(
@@ -112,51 +115,6 @@ export function compileProtobufSchema(sources: readonly ProtobufSchemaSource[]):
     throw schemaError('Protobuf value schema must declare at least one top-level message');
   }
   return { root, packageName, topLevelMessageCount };
-}
-
-function readVarint(input: Uint8Array, start: number): { value: bigint; next: number } {
-  let value = 0n;
-  let shift = 0n;
-  let offset = start;
-  for (let count = 0; count < 10; count += 1) {
-    if (offset >= input.byteLength) {
-      throw new TableflowError('KAFKA_RECORD_INVALID', 'Confluent Protobuf message index is truncated');
-    }
-    const byte = input[offset++]!;
-    value |= BigInt(byte & 0x7f) << shift;
-    if ((byte & 0x80) === 0) return { value, next: offset };
-    shift += 7n;
-  }
-  throw new TableflowError('KAFKA_RECORD_INVALID', 'Confluent Protobuf message index varint is too large');
-}
-
-function decodeZigZag(value: bigint): bigint {
-  return (value >> 1n) ^ -(value & 1n);
-}
-
-function readMessageIndexes(input: Uint8Array): { indexes: number[]; bodyOffset: number } {
-  if (input.byteLength === 0) {
-    throw new TableflowError('KAFKA_RECORD_INVALID', 'Confluent Protobuf value has no message indexes');
-  }
-  if (input[0] === 0) return { indexes: [0], bodyOffset: 1 };
-
-  const encodedLength = readVarint(input, 0);
-  const length = decodeZigZag(encodedLength.value);
-  if (length < 1n || length > BigInt(MAX_MESSAGE_INDEX_DEPTH)) {
-    throw new TableflowError('KAFKA_RECORD_INVALID', 'Confluent Protobuf message index depth is invalid');
-  }
-  const indexes: number[] = [];
-  let offset = encodedLength.next;
-  for (let index = 0; index < Number(length); index += 1) {
-    const encodedIndex = readVarint(input, offset);
-    const decodedIndex = decodeZigZag(encodedIndex.value);
-    if (decodedIndex < 0n || decodedIndex > 0x7fffffffn) {
-      throw new TableflowError('KAFKA_RECORD_INVALID', 'Confluent Protobuf message index is invalid');
-    }
-    indexes.push(Number(decodedIndex));
-    offset = encodedIndex.next;
-  }
-  return { indexes, bodyOffset: offset };
 }
 
 function messageTypeAt(schema: CompiledProtobufSchema, indexes: readonly number[]): protobuf.Type {
@@ -199,11 +157,19 @@ function selectProtobufMessage(
     if (input.byteLength < 6 || input[0] !== 0) {
       throw new TableflowError('KAFKA_RECORD_INVALID', 'Kafka value has an invalid Confluent Protobuf frame');
     }
-    const indexed = readMessageIndexes(input.subarray(5));
-    return {
-      messageType: messageTypeAt(schema, indexed.indexes),
-      payload: input.subarray(5 + indexed.bodyOffset),
-    };
+    try {
+      const frame = decodeConfluentFrame(input, true);
+      return { messageType: messageTypeAt(schema, frame.indexes!), payload: frame.payload };
+    } catch (cause) {
+      if (cause instanceof TableflowError) throw cause;
+      throw new TableflowError(
+        'KAFKA_RECORD_INVALID',
+        cause instanceof Error ? cause.message : 'Invalid Protobuf indexes',
+        {
+          cause,
+        },
+      );
+    }
   }
   const messageTypes = namespaceAt(schema.root, schema.packageName)
     .nestedArray.filter((item): item is protobuf.Type => item instanceof protobuf.Type)

@@ -1,3 +1,4 @@
+import { mockCatalogConnect } from './support/transactional-catalog.mjs';
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import test from 'node:test';
@@ -186,6 +187,7 @@ test('checks physical types after normalization', async (t) => {
               partition: 0,
               offset: 0n,
               timestamp: 0n,
+              headers: [],
               key: null,
               value:
                 item.format === 'AVRO'
@@ -199,7 +201,7 @@ test('checks physical types after normalization', async (t) => {
         },
         async close() {},
       };
-      t.mock.method(RestCatalog, 'connect', async () => catalog);
+      mockCatalogConnect(t, RestCatalog, async () => catalog);
       t.mock.method(KafkaClient.prototype, 'describeCluster', async () => ({ clusterId: 'cluster' }));
       t.mock.method(KafkaClient.prototype, 'consumer', () => consumer);
       t.mock.method(KafkaClient.prototype, 'disconnect', () => {});

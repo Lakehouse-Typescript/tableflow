@@ -1,0 +1,111 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { validateConfig } from '../dist/config.js';
+import { inferJsonSchema, TableflowMaterializer } from '../dist/index.js';
+import { SourceSchemas, normalizeSourceRecord } from '../dist/source-schemas.js';
+
+const base = {
+  kafka: { brokers: ['localhost:9092'], topic: 'orders', groupId: 'orders' },
+  catalog: { url: 'http://localhost:8181', allowLocalFileIO: true },
+  table: { namespace: ['analytics'] },
+};
+
+test('decodes raw JSON using inline schemas without a registry', async () => {
+  const schema = {
+    type: 'object',
+    properties: { id: { type: 'integer' }, name: { type: 'string' } },
+    required: ['id'],
+    additionalProperties: false,
+  };
+  const config = validateConfig({
+    ...base,
+    sourceSchemas: { value: { type: 'JSON', schema }, key: { type: 'JSON_SAMPLE', samples: [{ id: 1 }] } },
+  });
+  const sources = new SourceSchemas(config, undefined);
+  const value = await sources.decode(
+    Buffer.from('{"id":9007199254740993,"name":"first"}'),
+    'value',
+    new Map(),
+  );
+  const key = await sources.tryDecode(Buffer.from('{"id":1}'), 'key', new Map());
+  assert.equal(normalizeSourceRecord(value).id, 9007199254740993n);
+  assert.equal(normalizeSourceRecord(key).id, 1);
+  await assert.rejects(sources.decode(Buffer.from('{"id":"bad"}'), 'value', new Map()), {
+    code: 'KAFKA_RECORD_INVALID',
+  });
+  await assert.rejects(sources.decode(Buffer.from('{"id":1,"extra":true}'), 'value', new Map()), {
+    code: 'KAFKA_RECORD_INVALID',
+  });
+});
+
+test('infers stable nested schemas from samples and rejects ambiguous data', () => {
+  const schema = inferJsonSchema([
+    { id: 1, amount: 1, tags: ['a'], detail: { label: 'a' } },
+    { id: 2, amount: 2.5, tags: [], detail: { label: 'b', rank: null } },
+    { id: 3, amount: 3, tags: ['b'], detail: { label: 'c', rank: 2 } },
+  ]);
+  assert.equal(schema.properties.amount.type, 'number');
+  assert.deepEqual(schema.properties.detail.properties.rank.type, ['integer', 'null']);
+  assert.deepEqual(schema.properties.detail.required, ['label']);
+  assert.deepEqual(inferJsonSchema([{ b: 1, a: 'x' }]), inferJsonSchema([{ a: 'x', b: 1 }]));
+  for (const samples of [[{}], [{ x: null }], [{ x: [] }], [{ x: 1 }, { x: 'a' }]]) {
+    assert.throws(() => inferJsonSchema(samples), { code: 'INVALID_CONFIG' });
+  }
+});
+
+test('resolves local references in inline schemas', async () => {
+  const schema = {
+    $ref: '#/$defs/order',
+    $defs: { order: { type: 'object', properties: { id: { type: 'integer' } }, required: ['id'] } },
+  };
+  const sources = new SourceSchemas(
+    validateConfig({ ...base, sourceSchemas: { value: { type: 'JSON', schema } } }),
+    undefined,
+  );
+  const value = await sources.decode(Buffer.from('{"id":1}'), 'value', new Map());
+  assert.equal(normalizeSourceRecord(value).id, 1);
+  await assert.rejects(sources.decode(Buffer.from('{"id":"bad"}'), 'value', new Map()), {
+    code: 'KAFKA_RECORD_INVALID',
+  });
+});
+
+test('validates schema sources and wire formats', () => {
+  const value = { type: 'JSON_SAMPLE', samples: [{ id: 1 }] };
+  assert.throws(() => validateConfig(base), /Schema Registry URL/u);
+  assert.throws(
+    () => validateConfig({ ...base, sourceSchemas: { value }, wireFormat: { value: 'CONFLUENT' } }),
+    /raw JSON/u,
+  );
+  assert.throws(
+    () => validateConfig({ ...base, sourceSchemas: { value }, wireFormat: { key: 'RAW' } }),
+    /key schema/u,
+  );
+  assert.throws(
+    () => validateConfig({ ...base, sourceSchemas: { value }, consumer: { enableAutoCommit: true } }),
+    /controls Kafka commits/u,
+  );
+  assert.throws(
+    () =>
+      new TableflowMaterializer({ ...base, sourceSchemas: { value: { ...value, samples: [{ x: null }] } } }),
+    /infer/u,
+  );
+});
+
+test('serializes status counters and offsets without losing precision', () => {
+  const materializer = new TableflowMaterializer({
+    ...base,
+    sourceSchemas: { value: { type: 'JSON_SAMPLE', samples: [{ id: 1 }] } },
+  });
+  const status = materializer.status;
+  status.recordsRead = 9007199254740993n;
+  status.lastSkippedRecord = { topic: 'orders', partition: 2, offset: 9007199254740995n, error: 'invalid' };
+  const cause = new Error('failed');
+  cause.cause = cause;
+  status.lastErrorCause = cause;
+  const json = JSON.parse(JSON.stringify(status));
+  assert.equal(json.recordsRead, '9007199254740993');
+  assert.equal(json.lastSkippedRecord.offset, '9007199254740995');
+  assert.equal(json.lastErrorCause, 'Error: failed');
+  assert.equal(status.recordsRead, 9007199254740993n);
+  assert.deepEqual(status.toJSON().lastSkippedRecord, json.lastSkippedRecord);
+});

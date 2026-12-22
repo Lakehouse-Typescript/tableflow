@@ -1,5 +1,6 @@
 import { defineSchema } from 'iceberg-typescript';
-import type { FieldDefinition, IcebergType, Schema, TypeDefinition } from 'iceberg-typescript';
+import type { FieldDefinition, TypeDefinition } from 'iceberg-typescript';
+import type { IcebergType, Schema } from './schema-types.js';
 import { TableflowError } from './errors.js';
 
 export interface DeltaSchemaField {

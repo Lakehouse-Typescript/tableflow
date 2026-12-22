@@ -49,6 +49,13 @@ export interface SchemaSubjectVersionResponse extends SchemaLookupResponse {
   version: number;
 }
 
+/** @internal */
+export class SchemaRegistrySchemaNotFoundError extends TableflowError {
+  constructor(message: string, url: string) {
+    super('SCHEMA_REGISTRY_NOT_FOUND', message, { status: 404, url });
+  }
+}
+
 export class SchemaRegistryClient {
   readonly #baseUrl: URL;
   readonly #headers: Readonly<Record<string, string>>;
@@ -272,6 +279,34 @@ export class SchemaRegistryClient {
     };
   }
 
+  async checkCompatibility(
+    subject: string,
+    previousVersion: number,
+    candidate: SchemaLookupResponse,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    if (!Number.isSafeInteger(previousVersion) || previousVersion < 1) {
+      throw new TableflowError('INVALID_CONFIG', 'Schema Registry version must be a positive integer');
+    }
+    const response = await this.#request<unknown>(
+      `/compatibility/subjects/${resourceSegment(subject)}/versions/${previousVersion}`,
+      signal,
+      {
+        schema: candidate.schema,
+        ...(candidate.schemaType === undefined ? {} : { schemaType: candidate.schemaType }),
+        ...(candidate.references === undefined ? {} : { references: candidate.references }),
+      },
+    );
+    if (
+      typeof response !== 'object' ||
+      response === null ||
+      typeof (response as Record<string, unknown>)['is_compatible'] !== 'boolean'
+    ) {
+      throw new TableflowError('SCHEMA_REGISTRY_INVALID', 'Schema Registry returned invalid compatibility');
+    }
+    return (response as { is_compatible: boolean }).is_compatible;
+  }
+
   #schemaFields(schema: Record<string, unknown>): SchemaLookupResponse {
     if (typeof schema['schema'] !== 'string') {
       throw new TableflowError('SCHEMA_REGISTRY_INVALID', 'Schema Registry response has no schema text');
@@ -326,7 +361,7 @@ export class SchemaRegistryClient {
     };
   }
 
-  async #request<T>(path: string, signal?: AbortSignal): Promise<T> {
+  async #request<T>(path: string, signal?: AbortSignal, body?: SchemaLookupResponse): Promise<T> {
     const url = new URL(path.replace(/^\//u, ''), this.#baseUrl);
     for (let attempt = 0; attempt <= this.#maxRetries; attempt += 1) {
       signal?.throwIfAborted();
@@ -335,7 +370,9 @@ export class SchemaRegistryClient {
       let response: Response;
       try {
         response = await fetchSameOrigin(this.#fetch, url, {
-          headers: this.#headers,
+          headers:
+            body === undefined ? this.#headers : { ...this.#headers, 'Content-Type': 'application/json' },
+          ...(body === undefined ? {} : { method: 'POST', body: JSON.stringify(body) }),
           signal: requestSignal,
         });
       } catch (cause) {
@@ -405,6 +442,9 @@ export class SchemaRegistryClient {
             : Math.min(2_000, 100 * 2 ** attempt);
         await delay(retryDelay, undefined, { signal });
         continue;
+      }
+      if (response.status === 404 && error?.['error_code'] === 40403) {
+        throw new SchemaRegistrySchemaNotFoundError(message, url.href);
       }
       throw new TableflowError(
         response.status === 404 ? 'SCHEMA_REGISTRY_NOT_FOUND' : 'MATERIALIZATION_FAILED',

@@ -1,3 +1,5 @@
+import { TableflowApiError } from './error-definitions.js';
+export { TableflowApiError } from './error-definitions.js';
 import { Buffer } from 'node:buffer';
 import { fetchSameOrigin, MAX_TIMER_MS, resourceSegment } from './http.js';
 
@@ -272,39 +274,6 @@ export interface TableflowApiIssue {
   message?: string | null;
 }
 
-export class TableflowApiError extends Error {
-  readonly errors: TableflowApiIssue[];
-  readonly requestId: string | undefined;
-  readonly retryAfter: number | undefined;
-  readonly rateLimit: {
-    limit: number | undefined;
-    remaining: number | undefined;
-    resetSeconds: number | undefined;
-  };
-
-  constructor(
-    readonly status: number,
-    errors: TableflowApiIssue[],
-    responseText: string,
-    headers: Headers,
-  ) {
-    const detail = errors
-      .map((issue) => issue.detail ?? issue.title ?? issue.message ?? issue.code)
-      .filter((value): value is string => Boolean(value))
-      .join('; ');
-    super(detail || responseText || `Confluent Tableflow API returned HTTP ${status}`);
-    this.name = 'TableflowApiError';
-    this.errors = errors;
-    this.requestId = headers.get('x-request-id') ?? undefined;
-    this.retryAfter = parseRetryAfter(headers.get('retry-after'));
-    this.rateLimit = {
-      limit: parseHeaderNumber(headers.get('x-ratelimit-limit')),
-      remaining: parseHeaderNumber(headers.get('x-ratelimit-remaining')),
-      resetSeconds: parseHeaderNumber(headers.get('x-ratelimit-reset')),
-    };
-  }
-}
-
 export class TableflowCloudClient {
   readonly #baseUrl: URL;
   readonly #authorization: string;
@@ -344,8 +313,7 @@ export class TableflowCloudClient {
     params: TableflowRegionListParams = {},
     options: TableflowRequestOptions = {},
   ): Promise<TableflowResourceList<TableflowRegion>> {
-    const query = new URLSearchParams();
-    if (params.cloud) query.set('cloud', params.cloud);
+    const query = regionFilters(params);
     appendPagination(query, params);
     return this.#listPage(`${API_PREFIX}/regions${queryString(query)}`, options);
   }
@@ -354,11 +322,8 @@ export class TableflowCloudClient {
     params: Omit<TableflowRegionListParams, 'pageToken'> = {},
     options: TableflowRequestOptions = {},
   ): Promise<TableflowRegion[]> {
-    const { pageSize, ...filters } = params;
-    return this.#listAll(`${API_PREFIX}/regions`, (nextPageUrl) =>
-      nextPageUrl === undefined
-        ? this.listRegions({ ...filters, ...(pageSize === undefined ? {} : { pageSize }) }, options)
-        : this.#listPage(nextPageUrl, options),
+    return this.#listAll(`${API_PREFIX}/regions`, regionFilters(params), (nextPageUrl) =>
+      nextPageUrl === undefined ? this.listRegions(params, options) : this.#listPage(nextPageUrl, options),
     );
   }
 
@@ -366,10 +331,7 @@ export class TableflowCloudClient {
     params: TableflowTopicListParams,
     options: TableflowRequestOptions = {},
   ): Promise<TableflowResourceList<TableflowTopic>> {
-    const query = requiredScopeQuery(params.environment, params.kafkaCluster);
-    if (params.tableFormats) {
-      for (const format of params.tableFormats) query.append('spec.table_formats', format);
-    }
+    const query = topicFilters(params);
     appendPagination(query, params);
     return this.#listPage(`${API_PREFIX}/tableflow-topics${queryString(query)}`, options);
   }
@@ -378,11 +340,8 @@ export class TableflowCloudClient {
     params: Omit<TableflowTopicListParams, 'pageToken'>,
     options: TableflowRequestOptions = {},
   ): Promise<TableflowTopic[]> {
-    const { pageSize, ...filters } = params;
-    return this.#listAll(`${API_PREFIX}/tableflow-topics`, (nextPageUrl) =>
-      nextPageUrl === undefined
-        ? this.listTopics({ ...filters, ...(pageSize === undefined ? {} : { pageSize }) }, options)
-        : this.#listPage(nextPageUrl, options),
+    return this.#listAll(`${API_PREFIX}/tableflow-topics`, topicFilters(params), (nextPageUrl) =>
+      nextPageUrl === undefined ? this.listTopics(params, options) : this.#listPage(nextPageUrl, options),
     );
   }
 
@@ -433,14 +392,13 @@ export class TableflowCloudClient {
     params: Omit<TableflowCatalogIntegrationListParams, 'pageToken'>,
     options: TableflowRequestOptions = {},
   ): Promise<TableflowCatalogIntegration[]> {
-    const { pageSize, ...filters } = params;
-    return this.#listAll(`${API_PREFIX}/catalog-integrations`, (nextPageUrl) =>
-      nextPageUrl === undefined
-        ? this.listCatalogIntegrations(
-            { ...filters, ...(pageSize === undefined ? {} : { pageSize }) },
-            options,
-          )
-        : this.#listPage(nextPageUrl, options),
+    return this.#listAll(
+      `${API_PREFIX}/catalog-integrations`,
+      requiredScopeQuery(params.environment, params.kafkaCluster),
+      (nextPageUrl) =>
+        nextPageUrl === undefined
+          ? this.listCatalogIntegrations(params, options)
+          : this.#listPage(nextPageUrl, options),
     );
   }
 
@@ -509,6 +467,7 @@ export class TableflowCloudClient {
 
   async #listAll<T>(
     endpointPath: string,
+    filters: URLSearchParams,
     loadPage: (nextPageUrl?: URL) => Promise<TableflowResourceList<T>>,
   ): Promise<T[]> {
     const data: T[] = [];
@@ -525,6 +484,7 @@ export class TableflowCloudClient {
       data.push(...page.data);
       nextPageUrl = getNextPageUrl(page.metadata.next, this.#baseUrl, endpointPath);
       if (nextPageUrl === undefined) return data;
+      preserveListFilters(nextPageUrl, filters);
       if (seenLinks.has(nextPageUrl.href)) {
         throw new Error('Confluent Tableflow API returned a repeated pagination link.');
       }
@@ -593,6 +553,30 @@ export class TableflowCloudClient {
   }
 }
 
+function regionFilters(params: TableflowRegionListParams): URLSearchParams {
+  const query = new URLSearchParams();
+  if (params.cloud) query.set('cloud', params.cloud);
+  return query;
+}
+
+function topicFilters(params: TableflowTopicListParams): URLSearchParams {
+  const query = requiredScopeQuery(params.environment, params.kafkaCluster);
+  for (const format of params.tableFormats ?? []) query.append('spec.table_formats', format);
+  return query;
+}
+
+function preserveListFilters(url: URL, filters: URLSearchParams): void {
+  for (const key of new Set(filters.keys())) {
+    const expected = filters.getAll(key);
+    const actual = url.searchParams.getAll(key);
+    if (actual.length === 0) {
+      for (const value of expected) url.searchParams.append(key, value);
+    } else if (JSON.stringify(actual.sort()) !== JSON.stringify(expected.sort())) {
+      throw new Error(`Confluent Tableflow API next link changed the '${key}' filter.`);
+    }
+  }
+}
+
 function appendPagination(query: URLSearchParams, params: { pageSize?: number; pageToken?: string }): void {
   if (params.pageSize !== undefined) {
     if (!Number.isInteger(params.pageSize) || params.pageSize < 1 || params.pageSize > 100) {
@@ -652,22 +636,4 @@ function getApiIssues(payload: unknown): TableflowApiIssue[] {
   const errors = payload.errors;
   if (!Array.isArray(errors)) return [];
   return errors.filter((error): error is TableflowApiIssue => typeof error === 'object' && error !== null);
-}
-
-function parseHeaderNumber(value: string | null): number | undefined {
-  if (value === null) return undefined;
-  const parsed = Number(value);
-  return Number.isFinite(parsed) ? parsed : undefined;
-}
-
-function parseRetryAfter(value: string | null): number | undefined {
-  if (value === null) return undefined;
-  if (/^\d+$/u.test(value)) {
-    const seconds = Number(value);
-    return Number.isSafeInteger(seconds) ? seconds : undefined;
-  }
-  if (!/[A-Za-z]{3}/u.test(value)) return undefined;
-  const retryAt = Date.parse(value);
-  if (!Number.isFinite(retryAt)) return undefined;
-  return Math.ceil(Math.max(0, retryAt - Date.now()) / 1_000);
 }

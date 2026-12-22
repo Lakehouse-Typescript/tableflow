@@ -1,7 +1,7 @@
-import type { IcebergType, Schema } from 'iceberg-typescript';
+import { canonicalPrimitiveType, type IcebergType, type Schema } from './schema-types.js';
 
 function projectType(type: IcebergType): unknown {
-  if (typeof type === 'string') return type;
+  if (typeof type === 'string') return canonicalPrimitiveType(type);
   if (type.type === 'struct') {
     return {
       type: 'struct',
@@ -43,7 +43,11 @@ export function sameSchema(left: Schema, right: Schema): boolean {
 
 function typeAllowsHistoricalProjection(tableType: IcebergType, recordType: IcebergType): boolean {
   if (typeof tableType === 'string' || typeof recordType === 'string') {
-    return tableType === recordType;
+    return (
+      typeof tableType === 'string' &&
+      typeof recordType === 'string' &&
+      canonicalPrimitiveType(tableType) === canonicalPrimitiveType(recordType)
+    );
   }
   if (tableType.type !== recordType.type) return false;
   if (tableType.type === 'struct' && recordType.type === 'struct') {
@@ -103,7 +107,11 @@ export function schemaAllowsHistoricalProjection(tableSchema: Schema, recordSche
 
 function typeRetainedInLatest(tableType: IcebergType, latestType: IcebergType): boolean {
   if (typeof tableType === 'string' || typeof latestType === 'string') {
-    return tableType === latestType;
+    return (
+      typeof tableType === 'string' &&
+      typeof latestType === 'string' &&
+      canonicalPrimitiveType(tableType) === canonicalPrimitiveType(latestType)
+    );
   }
   if (tableType.type !== latestType.type) return false;
   if (tableType.type === 'struct' && latestType.type === 'struct') {

@@ -36,42 +36,77 @@ jobs:
         run: npm test
       - name: Check package archive
         run: npm run check:package
+      - name: Check README installs with published siblings
+        if: matrix.node-version == 24
+        run: npm run test:readme-installs
 
   schema-registry-e2e:
     name: Schema Registry end-to-end
     runs-on: ubuntu-latest
+    env:
+      SCHEMA_REGISTRY_CLI: ${{ github.workspace }}/node_modules/.bin/schema-registry
     steps:
       - name: Check out Tableflow
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Check out Kafka Platform
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: Lakehouse-Typescript/kafka-platform
-          ref: 9409ad27e9e2eab3a29ad49f7f0c94114f51db8c
-          path: .integration/kafka-platform
       - name: Set up Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: |
-            package-lock.json
-            .integration/kafka-platform/package-lock.json
       - name: Install Tableflow dependencies
         run: npm ci
-      - name: Install Kafka Platform dependencies
-        run: npm ci
-        working-directory: .integration/kafka-platform
-      - name: Build Kafka Platform
-        run: npm run build
-        working-directory: .integration/kafka-platform
       - name: Build Tableflow
         run: npm run build
       - name: Run live registry schema evolution
         run: node --test test/schema-registry.integration.test.mjs
-        env:
-          SCHEMA_REGISTRY_CLI: ${{ github.workspace }}/.integration/kafka-platform/dist/schema-registry/bin/schema-registry.js
       - name: Run Kafka materialization and restart
         run: node --test test/kafka-materialization.integration.mjs
+      - name: Install Iceberg Catalog
+        run: |
+          mkdir -p "$RUNNER_TEMP/iceberg-catalog"
+          npm install --prefix "$RUNNER_TEMP/iceberg-catalog" --no-save --ignore-scripts --no-audit --no-fund 'iceberg-catalog@>=0.6.1'
+      - name: Verify registry evolution into Iceberg
+        run: node --test --test-name-pattern=ICEBERG test/kafka-materialization.integration.mjs
         env:
-          SCHEMA_REGISTRY_CLI: ${{ github.workspace }}/.integration/kafka-platform/dist/schema-registry/bin/schema-registry.js
+          ICEBERG_CATALOG_CLI: ${{ runner.temp }}/iceberg-catalog/node_modules/iceberg-catalog/dist/cli.js
+
+  streaming-compatibility:
+    name: Streaming compatibility (${{ matrix.dependencies }})
+    runs-on: ubuntu-latest
+    services:
+      kafka:
+        image: apache/kafka:3.9.1
+        ports:
+          - 9092:9092
+        options: >-
+          --health-cmd "bash -c 'echo > /dev/tcp/localhost/9092'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    strategy:
+      fail-fast: false
+      matrix:
+        dependencies: [minimum, latest]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Install minimum supported versions
+        if: matrix.dependencies == 'minimum'
+        run: npm install --no-save --package-lock=false --ignore-scripts iceberg-typescript@0.7.0 kafka-platform@0.1.0 avro-type@0.1.0
+      - name: Install latest versions
+        if: matrix.dependencies == 'latest'
+        run: npm install --no-save --package-lock=false --ignore-scripts iceberg-typescript@latest kafka-platform@latest avro-type@latest
+      - name: Exercise crashes and rebalances
+        run: npm run test:integration:recovery
+        env:
+          KAFKA_BROKERS: localhost:9092
+      - name: Read the example with PyIceberg
+        if: matrix.dependencies == 'latest'
+        run: npm run example:iceberg

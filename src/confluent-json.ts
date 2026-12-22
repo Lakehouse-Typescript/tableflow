@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { decodeConfluentFrame } from './confluent-frame.js';
 import { compileJsonSchemaValidator } from './json-schema.js';
 import type { JsonSchemaValidator } from './json-schema.js';
 import { TableflowError } from './errors.js';
@@ -128,8 +129,8 @@ export function decodeConfluentJson(
     throw new TableflowError('SCHEMA_UNSUPPORTED', 'JSON Schema root must be an object');
   }
   const validate = options.validate ?? compileJsonSchemaValidator(schema as Record<string, unknown>);
-  const payload = framed ? input.subarray(5) : input;
   try {
+    const payload = framed ? decodeConfluentFrame(input).payload : input;
     const value = parseLosslessJson(decodeUtf8(payload), { preserveNumberLexemes: true });
     validate(value);
     return {

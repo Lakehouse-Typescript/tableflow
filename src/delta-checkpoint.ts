@@ -1,6 +1,7 @@
 import { defineSchema } from 'iceberg-typescript';
-import type { FieldDefinition, IcebergType, Schema } from 'iceberg-typescript';
+import type { FieldDefinition } from 'iceberg-typescript';
 import { TableflowError } from './errors.js';
+import type { IcebergType, Schema } from './schema-types.js';
 
 function object(value: unknown): Record<string, unknown> | undefined {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;

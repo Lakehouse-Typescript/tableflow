@@ -1,0 +1,59 @@
+[
+  {
+    "sources": [
+      {
+        "text": "syntax = \"proto3\"; package shop; message Order { string order_id = 1; int64 amount = 2; repeated string tags = 3; map<string, int32> counts = 4; enum State { UNKNOWN = 0; READY = 1; } State state = 5; message Item { string name = 1; } Item item = 6; } message Other { bool active = 1; }",
+        "encoded": "CgdkZWZhdWx0EgRzaG9wIrACCgVPcmRlchIZCghvcmRlcl9pZBgBIAEoCVIHb3JkZXJJZBIWCgZhbW91bnQYAiABKANSBmFtb3VudBISCgR0YWdzGAMgAygJUgR0YWdzEi8KBmNvdW50cxgEIAMoCzIXLnNob3AuT3JkZXIuQ291bnRzRW50cnlSBmNvdW50cxIcCgVzdGF0ZRgFIAEoCzIGLlN0YXRlUgVzdGF0ZRIZCgRpdGVtGAYgASgLMgUuSXRlbVIEaXRlbRo5CgtDb3VudHNFbnRyeRIQCgNrZXkYASABKAlSA2tleRIUCgV2YWx1ZRgCIAEoBVIFdmFsdWU6AjgBGhoKBEl0ZW0SEgoEbmFtZRgBIAEoCVIEbmFtZSIfCgVTdGF0ZRILCgdVTktOT1dOEAASCQoFUkVBRFkQASIfCgVPdGhlchIWCgZhY3RpdmUYASABKAhSBmFjdGl2ZWIGcHJvdG8z"
+      }
+    ],
+    "message": "shop.Order",
+    "value": {
+      "order_id": "abc",
+      "amount": "9223372036854775807",
+      "tags": ["a", "b"],
+      "counts": {
+        "x": 1
+      },
+      "state": 1,
+      "item": {
+        "name": "x"
+      }
+    }
+  },
+  {
+    "sources": [
+      {
+        "text": "syntax = \"proto3\"; package events; message Event { optional string title = 1; oneof choice { string name = 2; int32 count = 3; } bytes body = 4; }",
+        "encoded": "CgdkZWZhdWx0EgZldmVudHMieAoFRXZlbnQSGQoFdGl0bGUYASABKAlIAVIFdGl0bGWIAQESFAoEbmFtZRgCIAEoCUgAUgRuYW1lEhYKBWNvdW50GAMgASgFSABSBWNvdW50EhIKBGJvZHkYBCABKAxSBGJvZHlCCAoGY2hvaWNlQggKBl90aXRsZWIGcHJvdG8z"
+      }
+    ],
+    "message": "events.Event",
+    "value": {
+      "title": "title",
+      "name": "hello",
+      "body": "AQI="
+    }
+  },
+  {
+    "sources": [
+      {
+        "text": "syntax = \"proto3\"; package shop; import \"common.proto\"; import \"google/protobuf/timestamp.proto\"; message Order { common.Address address = 1; google.protobuf.Timestamp created_at = 2; }",
+        "encoded": "CgdkZWZhdWx0EgRzaG9wGgxjb21tb24ucHJvdG8aH2dvb2dsZS9wcm90b2J1Zi90aW1lc3RhbXAucHJvdG8ibQoFT3JkZXISKQoHYWRkcmVzcxgBIAEoCzIPLmNvbW1vbi5BZGRyZXNzUgdhZGRyZXNzEjkKCmNyZWF0ZWRfYXQYAiABKAsyGi5nb29nbGUucHJvdG9idWYuVGltZXN0YW1wUgljcmVhdGVkQXRiBnByb3RvMw=="
+      },
+      {
+        "text": "syntax = \"proto3\"; package common; message Address { string street_name = 1; }",
+        "encoded": "CgdkZWZhdWx0EgZjb21tb24iKgoHQWRkcmVzcxIfCgtzdHJlZXRfbmFtZRgBIAEoCVIKc3RyZWV0TmFtZWIGcHJvdG8z"
+      }
+    ],
+    "message": "shop.Order",
+    "value": {
+      "address": {
+        "street_name": "Main"
+      },
+      "created_at": {
+        "seconds": "123",
+        "nanos": 456000000
+      }
+    }
+  }
+]

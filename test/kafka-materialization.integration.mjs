@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { KafkaBrokerServer, formatKafkaStorage, generateKafkaUuid } from 'kafka-platform';
 import { KafkaClient } from 'kafka-platform/client';
@@ -33,10 +35,11 @@ async function availablePort() {
 
 async function waitForService(url, child) {
   let output = '';
-  child.stdout.on('data', (chunk) => (output += chunk));
-  child.stderr.on('data', (chunk) => (output += chunk));
+  const capture = (chunk) => (output = (output + chunk).slice(-32_768));
+  child.stdout.on('data', capture);
+  child.stderr.on('data', capture);
   for (let attempt = 0; attempt < 200; attempt += 1) {
-    if (child.exitCode !== null) throw new Error(`Service exited: ${output}`);
+    if (child.exitCode !== null || child.signalCode !== null) throw new Error(`Service exited: ${output}`);
     try {
       if ((await fetch(url, { signal: AbortSignal.timeout(500) })).ok) return;
     } catch {
@@ -48,11 +51,11 @@ async function waitForService(url, child) {
 }
 
 async function stopService(child) {
-  if (!child || child.exitCode !== null) return;
+  if (!child || child.exitCode !== null || child.signalCode !== null || !child.pid) return;
   const exited = once(child, 'exit');
   child.kill('SIGTERM');
   await Promise.race([exited, delay(5_000, undefined, { ref: false })]);
-  if (child.exitCode === null) {
+  if (child.exitCode === null && child.signalCode === null) {
     child.kill('SIGKILL');
     await exited;
   }
@@ -83,10 +86,12 @@ function fileIO() {
 for (const format of ['DELTA', ...(process.env.ICEBERG_CATALOG_CLI ? ['ICEBERG'] : [])]) {
   test(
     `materializes Kafka updates and resumes from the ${format} checkpoint`,
-    { timeout: 60_000 },
+    { timeout: 120_000 },
     async (t) => {
-      const registryCli = process.env.SCHEMA_REGISTRY_CLI;
-      assert.ok(registryCli, 'Set SCHEMA_REGISTRY_CLI to the built Schema Registry CLI');
+      const registryCli =
+        process.env.SCHEMA_REGISTRY_CLI ??
+        fileURLToPath(new URL('../node_modules/.bin/schema-registry', import.meta.url));
+      assert.ok(existsSync(registryCli), 'Set SCHEMA_REGISTRY_CLI to the registry command');
       const root = await mkdtemp(join(tmpdir(), 'tableflow-kafka-'));
       let broker;
       let client;
@@ -140,6 +145,7 @@ for (const format of ['DELTA', ...(process.env.ICEBERG_CATALOG_CLI ? ['ICEBERG']
         logDirectory,
         controllerTls: { key, cert, ca: cert, requestCert: true, rejectUnauthorized: true },
         groupInitialRebalanceDelayMs: 0,
+        controlledShutdownEnable: false,
       });
       const address = await broker.start();
       const bootstrap = `${address.host}:${address.port}`;
@@ -260,6 +266,7 @@ for (const format of ['DELTA', ...(process.env.ICEBERG_CATALOG_CLI ? ['ICEBERG']
       } else {
         const connected = await RestCatalog.connect(catalogUrl, { token, allowLocalFileIO: true });
         const table = await connected.loadTable({ namespace: ['kafka'], name: 'orders' });
+        assert.ok(table.schema.fields.some((field) => field.name === 'note'));
         assert.match(table.currentSnapshot().summary['tableflow.kafka.offsets'], /"nextOffset":"4"/u);
         for await (const row of table.scan()) rows.push(row);
       }

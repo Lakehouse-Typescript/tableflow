@@ -1,10 +1,11 @@
+import { mockCatalogConnect } from './support/transactional-catalog.mjs';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { RestCatalog, defineSchema } from 'iceberg-typescript';
-import { KafkaClient } from 'kafka-platform/client';
+import { KafkaBrokerError, KafkaClient } from 'kafka-platform/client';
 import { SchemaRegistryClient } from '../dist/schema-registry-client.js';
 import { TableflowMaterializer } from '../dist/materializer.js';
 
@@ -195,6 +196,7 @@ function installRegistry(
     versions = new Map(),
     subjects = new Map(),
     subjectVersions = new Map(),
+    compatible = true,
   } = {},
 ) {
   const latestCalls = [];
@@ -202,6 +204,7 @@ function installRegistry(
   const versionCalls = [];
   const subjectCalls = [];
   const subjectVersionCalls = [];
+  const compatibilityCalls = [];
   t.mock.method(SchemaRegistryClient.prototype, 'getLatestSchemaBySubject', async (subject) => {
     latestCalls.push(subject);
     return typeof latest === 'function' ? latest(subject, latestCalls.length) : latest;
@@ -225,7 +228,11 @@ function installRegistry(
     if (!value) throw new Error(`missing subject ${subject}:${version}`);
     return value;
   });
-  return { latestCalls, schemaCalls, versionCalls, subjectCalls, subjectVersionCalls };
+  t.mock.method(SchemaRegistryClient.prototype, 'checkCompatibility', async (subject, version, schema) => {
+    compatibilityCalls.push([subject, version, schema]);
+    return typeof compatible === 'function' ? compatible(subject, version, schema) : compatible;
+  });
+  return { latestCalls, schemaCalls, versionCalls, subjectCalls, subjectVersionCalls, compatibilityCalls };
 }
 
 function lineActions(files, version) {
@@ -347,6 +354,100 @@ test('retries a Kafka commit without writing the batch twice', async (t) => {
   assert.equal([...storage.files.keys()].filter((path) => path.endsWith('.parquet')).length, 1);
 });
 
+test('reports a stalled commit and resumes after a retry', async (t) => {
+  const controller = new AbortController();
+  const failure = Object.assign(new Error('commit timed out'), { code: 'ETIMEDOUT' });
+  installKafka(t, {
+    controller,
+    batches: [[record()]],
+    commitError: (count) => (count === 1 ? failure : undefined),
+  });
+  installRegistry(t);
+  const events = [];
+  const metrics = [];
+  let stalledStatus;
+  const materializer = new TableflowMaterializer(baseConfig(memoryFileIO().io, { stallTimeoutMs: 30 }), {
+    onEvent(event) {
+      events.push(event);
+      if (event.type === 'stalled') stalledStatus = materializer.status;
+    },
+    onMetric: (metric) => metrics.push(metric),
+  });
+  await materializer.run({ signal: controller.signal });
+  const stalled = events.find((event) => event.type === 'stalled');
+  const resumed = events.find((event) => event.type === 'resumed');
+  assert.ok(stalled);
+  assert.equal(stalledStatus.stalledSince, stalled.since);
+  assert.equal(resumed.since, stalled.since);
+  assert.equal(metrics.filter((metric) => metric.name === 'stalls').length, 1);
+  assert.equal(materializer.status.stalledSince, undefined);
+  assert.equal(materializer.status.recordsWritten, 1n);
+});
+
+test('an idle poll does not report a stall', async (t) => {
+  const controller = new AbortController();
+  installKafka(t, {
+    controller,
+    async onPoll() {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      controller.abort();
+      return [];
+    },
+  });
+  installRegistry(t);
+  const events = [];
+  const materializer = new TableflowMaterializer(baseConfig(memoryFileIO().io, { stallTimeoutMs: 10 }), {
+    onEvent: (event) => events.push(event),
+  });
+  await materializer.run({ signal: controller.signal });
+  assert.equal(
+    events.some((event) => event.type === 'stalled'),
+    false,
+  );
+});
+
+test('stops before committing records that exceed the buffer limit', async (t) => {
+  const kafka = installKafka(t, {
+    batches: [[record({ offset: 0n })], [record({ offset: 1n })]],
+  });
+  installRegistry(t);
+  const materializer = new TableflowMaterializer(
+    baseConfig(memoryFileIO().io, {
+      maxBufferedBytes: 1_500,
+      table: { namespace: ['kafka'], format: 'DELTA', batch: { maxRecords: 10, maxWaitMs: 5_000 } },
+    }),
+  );
+  await assert.rejects(materializer.run(), { code: 'MATERIALIZATION_FAILED', message: /maxBufferedBytes/u });
+  assert.equal(kafka.commits.length, 0);
+  assert.equal(materializer.status.state, 'failed');
+});
+
+test('reports a stall while records are waiting for a batch', async (t) => {
+  const controller = new AbortController();
+  installKafka(t, {
+    controller,
+    async onPoll(count) {
+      if (count === 1) return [record()];
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      return [];
+    },
+  });
+  installRegistry(t);
+  const events = [];
+  const materializer = new TableflowMaterializer(
+    baseConfig(memoryFileIO().io, {
+      stallTimeoutMs: 10,
+      table: { namespace: ['kafka'], format: 'DELTA', batch: { maxRecords: 10, maxWaitMs: 40 } },
+    }),
+    { onEvent: (event) => events.push(event) },
+  );
+  await materializer.run({ signal: controller.signal });
+  assert.deepEqual(
+    events.filter((event) => ['stalled', 'resumed'].includes(event.type)).map((event) => event.type),
+    ['stalled', 'resumed'],
+  );
+});
+
 test('batches records across polls by the configured record limit', async (t) => {
   const controller = new AbortController();
   const kafka = installKafka(t, {
@@ -380,7 +481,35 @@ test('batches records across polls by the configured record limit', async (t) =>
   );
 });
 
+test('drains full buffered batches before polling again', async (t) => {
+  const controller = new AbortController();
+  const kafka = installKafka(t, {
+    controller,
+    abortAfterCommits: 3,
+    onPoll(count) {
+      if (count !== 1) throw new Error('Polled before draining the buffered records');
+      return [record({ offset: 0n }), record({ offset: 1n }), record({ offset: 2n })];
+    },
+  });
+  installRegistry(t);
+  const materializer = new TableflowMaterializer(
+    baseConfig(memoryFileIO().io, {
+      table: { namespace: ['kafka'], format: 'DELTA', batch: { maxRecords: 1, maxWaitMs: 5_000 } },
+    }),
+  );
+
+  await materializer.run({ signal: controller.signal });
+  assert.equal(kafka.polls.length, 1);
+  assert.deepEqual(
+    kafka.commits.map((offsets) => offsets[0].offset),
+    [1n, 2n, 3n],
+  );
+  assert.equal(materializer.status.recordsWritten, 3n);
+});
+
 test('flushes a batch when its age expires during a blocked poll', async (t) => {
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
   const controller = new AbortController();
   const kafka = installKafka(t, {
     controller,
@@ -401,6 +530,31 @@ test('flushes a batch when its age expires during a blocked poll', async (t) => 
   assert.equal(kafka.polls.length, 2);
   assert.equal(kafka.commits.length, 1);
   assert.equal(materializer.status.recordsWritten, 1n);
+});
+
+test('collects ready UPSERT polls within the default batch window', async (t) => {
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const controller = new AbortController();
+  const kafka = installKafka(t, {
+    controller,
+    onPoll(count, { signal }) {
+      if (count <= 2) return [record({ offset: BigInt(count - 1) })];
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+    },
+  });
+  installRegistry(t);
+  const materializer = new TableflowMaterializer(
+    baseConfig(memoryFileIO().io, {
+      table: { namespace: ['kafka'], format: 'DELTA', writeMode: 'UPSERT' },
+    }),
+  );
+  await materializer.run({ signal: controller.signal });
+  assert.equal(kafka.commits.length, 1);
+  assert.equal(kafka.commits[0][0].offset, 2n);
+  assert.equal(materializer.status.recordsRead, 2n);
 });
 
 test('loads Delta checkpoints on restart and skips Kafka records already written', async (t) => {
@@ -442,7 +596,7 @@ test('materializes nested Avro records, maps, arrays, decimals, and timestamps',
       { name: 'created', type: { type: 'long', logicalType: 'timestamp-millis' } },
     ],
   };
-  const datum = Buffer.from([2, 4, 2, 97, 2, 98, 0, 2, 2, 120, 14, 0, 4, 4, 0xd2, 0x08]);
+  const datum = Uint8Array.from([0, 2, 4, 2, 97, 2, 98, 0, 2, 2, 120, 14, 0, 4, 4, 0xd2, 0x08]).subarray(1);
   installKafka(t, { controller, batches: [[record({ value: datum, timestamp: -1n })]] });
   installRegistry(t, {
     latest: {
@@ -631,6 +785,45 @@ test('projects historical JSON records through compatible nested schema versions
   assert.ok(metadata);
 });
 
+test('stops an observed evolution when the registry rejects it', async (t) => {
+  const old = {
+    schema: '{"type":"object","properties":{"id":{"type":"integer"}}}',
+    schemaType: 'JSON',
+    id: 1,
+    subject: 'orders-value',
+    version: 1,
+  };
+  const latest = {
+    schema:
+      '{"type":"object","properties":{"id":{"type":"integer"},"note":{"type":["null","string"],"default":null}}}',
+    schemaType: 'JSON',
+    id: 2,
+    subject: 'orders-value',
+    version: 2,
+  };
+  const kafka = installKafka(t, {
+    batches: [[record({ value: Buffer.concat([Buffer.from([0, 0, 0, 0, 2]), Buffer.from('{"id":2}')]) })]],
+  });
+  const registry = installRegistry(t, {
+    latest,
+    schemas: new Map([[2, latest]]),
+    versions: new Map([[2, [{ subject: 'orders-value', version: 2 }]]]),
+    subjects: new Map([['orders-value:1', old]]),
+    compatible: false,
+  });
+  const materializer = new TableflowMaterializer(
+    baseConfig(memoryFileIO().io, {
+      wireFormat: { value: 'CONFLUENT' },
+    }),
+  );
+  await assert.rejects(materializer.run(), {
+    code: 'SCHEMA_EVOLUTION_REQUIRED',
+    message: /Schema Registry rejected version 2/u,
+  });
+  assert.equal(registry.compatibilityCalls.length, 1);
+  assert.equal(kafka.commits.length, 0);
+});
+
 test('checks historical schema versions and projects through a future incompatibility', async (t) => {
   const schemaResponse = (schema, id, version) => ({
     schema: JSON.stringify(schema),
@@ -715,7 +908,10 @@ test('checks historical schema versions and projects through a future incompatib
       [1, [{ subject: 'orders-value', version: 1 }]],
       [2, [{ subject: 'orders-value', version: 2 }]],
     ]),
-    subjects: new Map([['orders-value:1', schemaResponse(version1, 1, 1)]]),
+    subjects: new Map([
+      ['orders-value:1', schemaResponse(version1, 1, 1)],
+      ['orders-value:2', schemaResponse(version2, 2, 2)],
+    ]),
     subjectVersions: new Map([['orders-value', [1, 2, 3]]]),
   });
   const projected = new TableflowMaterializer(
@@ -838,7 +1034,7 @@ test('checks nested historical records against the current Iceberg schema', asyn
           'tableflow.kafka.cluster.id': 'tableflow-test-cluster',
         },
       });
-      t.mock.method(RestCatalog, 'connect', async () => ({
+      mockCatalogConnect(t, RestCatalog, async () => ({
         async namespaceExists() {
           return true;
         },
@@ -1116,7 +1312,7 @@ test('loads nested JSON Schema references once and validates referenced properti
           value: Buffer.from(
             JSON.stringify({
               id: 1,
-              profile: { name: 'Ada', address: { city: 'Berlin' } },
+              profile: { name: 'User01', address: { city: 'City02' } },
             }),
           ),
         }),
@@ -1555,7 +1751,7 @@ test('runs Delta UPSERTs, keeps the latest duplicate key, and deletes tombstones
   installRegistry(t);
   const materializer = new TableflowMaterializer(
     baseConfig(storage.io, {
-      table: { namespace: ['kafka'], format: 'DELTA', writeMode: 'UPSERT' },
+      table: { namespace: ['kafka'], format: 'DELTA', writeMode: 'UPSERT', batch: { maxWaitMs: 0 } },
     }),
   );
   await materializer.run({ signal: controller.signal });
@@ -1575,7 +1771,7 @@ test('rejects an UPSERT value record without a Kafka key', async (t) => {
   );
   await assert.rejects(materializer.run(), {
     code: 'KAFKA_RECORD_INVALID',
-    message: 'UPSERT records require a Kafka key',
+    message: /topic 'orders' partition 0 offset 0: UPSERT records require a Kafka key/u,
   });
   assert.equal(kafka.disconnects, 1);
 });
@@ -1627,7 +1823,10 @@ test('handles pre-abort, poll errors, commit errors, and invalid records with ac
   );
   await assert.rejects(invalidRecord.run(), { code: 'KAFKA_RECORD_INVALID' });
   assert.equal(invalidRecord.status.state, 'failed');
-  assert.equal(invalidRecord.status.lastError, 'UPSERT tombstones require a Kafka key');
+  assert.match(
+    invalidRecord.status.lastError,
+    /topic 'orders' partition 0 offset 0: UPSERT tombstones require a Kafka key/u,
+  );
   assert.equal(invalidKafka.disconnects, 1);
 });
 
@@ -1903,7 +2102,7 @@ test('handles empty polls, empty batches, tombstone-only inputs, and key schemas
   });
   const upsert = new TableflowMaterializer(
     baseConfig(memoryFileIO().io, {
-      table: { namespace: ['kafka'], format: 'DELTA', writeMode: 'UPSERT' },
+      table: { namespace: ['kafka'], format: 'DELTA', writeMode: 'UPSERT', batch: { maxWaitMs: 0 } },
     }),
   );
   await upsert.run({ signal: upsertController.signal });
@@ -2341,9 +2540,223 @@ function icebergConfig() {
 function icebergConfigWithUpsert() {
   return {
     ...icebergConfig(),
-    table: { namespace: ['kafka'], name: 'orders', format: 'ICEBERG', writeMode: 'UPSERT' },
+    table: {
+      namespace: ['kafka'],
+      name: 'orders',
+      format: 'ICEBERG',
+      writeMode: 'UPSERT',
+      batch: { maxWaitMs: 0 },
+    },
   };
 }
+
+test('writes decimal values to Iceberg schemas returned with spaces', async (t) => {
+  const { icebergSchemaForSources } = await import('../dist/schema-mapping.js');
+  const avro = {
+    type: 'record',
+    name: 'Payment',
+    fields: [
+      { name: 'id', type: 'int' },
+      { name: 'amount', type: { type: 'bytes', logicalType: 'decimal', precision: 20, scale: 0 } },
+    ],
+  };
+  const schema = structuredClone(
+    icebergSchemaForSources(
+      undefined,
+      { format: 'AVRO', schema: avro },
+      [
+        'cflt_metadata_topic',
+        'cflt_metadata_partition',
+        'cflt_metadata_offset',
+        'cflt_metadata_timestamp',
+        'cflt_metadata_leader_epoch',
+      ],
+      true,
+    ),
+  );
+  schema.fields.find((field) => field.name === 'amount').type = 'decimal(20, 0)';
+  const table = icebergTable(schema, { properties: { 'tableflow.kafka.topic': 'orders' } });
+  table.updateSchema = async () => {
+    throw new Error('Equivalent schemas must not evolve');
+  };
+  mockCatalogConnect(t, RestCatalog, async () => ({
+    async namespaceExists() {
+      return true;
+    },
+    async tableExists() {
+      return true;
+    },
+    async loadTable() {
+      return table;
+    },
+  }));
+  const controller = new AbortController();
+  installKafka(t, {
+    controller,
+    batches: [[record({ value: Uint8Array.from([2, 18, 0, ...Array(8).fill(255)]) })]],
+  });
+  installRegistry(t, { latest: jsonLatest({ schemaType: 'AVRO', schema: JSON.stringify(avro) }) });
+  await new TableflowMaterializer(icebergConfig()).run({ signal: controller.signal });
+  assert.equal(table.rows[0].amount, '18446744073709551615');
+});
+
+test('skips unpaired surrogates before writing and preserves valid Unicode', async (t) => {
+  for (const format of ['ICEBERG', 'DELTA']) {
+    await t.test(format, async (t) => {
+      const controller = new AbortController();
+      const kafka = installKafka(t, {
+        controller,
+        batches: [
+          [
+            record({
+              offset: 0n,
+              value: Buffer.from(JSON.stringify({ id: 1, name: String.fromCharCode(0xd800) })),
+            }),
+            record({ offset: 1n, value: Buffer.from(JSON.stringify({ id: 2, name: 'héllo 😀' })) }),
+          ],
+        ],
+      });
+      installRegistry(t);
+      const storage = memoryFileIO();
+      const table = icebergTable(defineSchema([{ name: 'id', type: 'long', required: false }]));
+      if (format === 'ICEBERG') {
+        mockCatalogConnect(t, RestCatalog, async () => ({
+          async namespaceExists() {
+            return true;
+          },
+          async tableExists() {
+            return false;
+          },
+          async createTable(_id, schema) {
+            table.schema = schema;
+            return table;
+          },
+        }));
+      }
+      const config = format === 'ICEBERG' ? icebergConfig() : baseConfig(storage.io);
+      config.table = { ...config.table, recordFailureStrategy: 'SKIP' };
+      const materializer = new TableflowMaterializer(config);
+      await materializer.run({ signal: controller.signal });
+      assert.equal(materializer.status.recordsSkipped, 1n);
+      assert.equal(materializer.status.recordsWritten, 1n);
+      assert.match(materializer.status.lastSkippedRecord.error, /unpaired Unicode surrogate/u);
+      assert.equal(kafka.commits[0][0].offset, 2n);
+      if (format === 'ICEBERG') assert.equal(table.rows[0].name, 'héllo 😀');
+    });
+  }
+});
+
+test('includes Kafka coordinates in invalid record failures', async (t) => {
+  installKafka(t, {
+    batches: [[record({ partition: 4, offset: 27n, value: Uint8Array.of(255) })]],
+  });
+  installRegistry(t);
+  const materializer = new TableflowMaterializer(baseConfig(memoryFileIO().io));
+  await assert.rejects(materializer.run(), {
+    code: 'KAFKA_RECORD_INVALID',
+    message: /topic 'orders' partition 4 offset 27: Kafka JSON is not valid UTF-8/u,
+  });
+});
+
+test('skips only confirmed missing schema IDs and keeps registry failures visible', async (t) => {
+  const frame = (id) => Uint8Array.from([0, 0, 0, 0, id, ...Buffer.from('{"id":1,"name":"ok"}')]);
+  for (const [registryCode, strategy, shouldSkip] of [
+    [40403, 'SKIP', true],
+    [40403, 'FAIL', false],
+    [40401, 'SKIP', false],
+  ]) {
+    await t.test(String(registryCode) + ' ' + strategy, async (t) => {
+      const controller = new AbortController();
+      const kafka = installKafka(t, {
+        controller,
+        batches: [[record({ offset: 0n, value: frame(99) }), record({ offset: 1n, value: frame(1) })]],
+      });
+      const config = baseConfig(memoryFileIO().io, {
+        wireFormat: { value: 'CONFLUENT' },
+        table: { namespace: ['kafka'], format: 'DELTA', recordFailureStrategy: strategy },
+        schemaRegistry: {
+          baseUrl: 'http://registry.test',
+          maxRetries: 0,
+          fetch: async (url) => {
+            const path = new URL(url).pathname;
+            if (/\/99(?:\/|$)/u.test(path)) {
+              return Response.json({ error_code: registryCode, message: 'Missing' }, { status: 404 });
+            }
+            if (path === '/schemas/ids/1/versions') {
+              return Response.json([{ subject: 'orders-value', version: 1 }]);
+            }
+            if (path === '/schemas/ids/1') {
+              return Response.json({ schemaType: 'JSON', schema: JSON.stringify(jsonSchema) });
+            }
+            if (path === '/subjects/orders-value/versions/latest') return Response.json(jsonLatest());
+            throw new Error('Unexpected registry path ' + path);
+          },
+        },
+      });
+      const materializer = new TableflowMaterializer(config);
+      if (shouldSkip) {
+        await materializer.run({ signal: controller.signal });
+        assert.equal(materializer.status.recordsSkipped, 1n);
+        assert.equal(materializer.status.recordsWritten, 1n);
+        assert.equal(kafka.commits[0][0].offset, 2n);
+      } else {
+        await assert.rejects(materializer.run(), {
+          code: registryCode === 40403 ? 'KAFKA_RECORD_INVALID' : 'SCHEMA_REGISTRY_NOT_FOUND',
+        });
+        assert.equal(kafka.commits.length, 0);
+      }
+    });
+  }
+});
+
+test('rejoins after a Kafka offset commit rebalance without rewriting durable rows', async (t) => {
+  for (const code of [22, 25, 27]) {
+    await t.test(`Kafka error ${code}`, async (t) => {
+      const table = icebergTable(defineSchema([{ name: 'id', type: 'long', required: false }]));
+      mockCatalogConnect(t, RestCatalog, async () => ({
+        async namespaceExists() {
+          return true;
+        },
+        async tableExists() {
+          return false;
+        },
+        async createTable(_id, schema) {
+          table.schema = schema;
+          return table;
+        },
+        async loadTable() {
+          return table;
+        },
+      }));
+      const controller = new AbortController();
+      const rebalance = new KafkaBrokerError(code, 'Consumer group membership changed');
+      const kafka = installKafka(t, {
+        controller,
+        onPoll: (count) => [record({ offset: BigInt(count - 1) })],
+        commitError: (count) => (count === 1 ? rebalance : undefined),
+      });
+      installRegistry(t);
+      const events = [];
+      const materializer = new TableflowMaterializer(icebergConfig(), {
+        onEvent: (event) => events.push(event),
+      });
+      await materializer.run({ signal: controller.signal });
+      assert.equal(table.rows.length, 2);
+      assert.equal(materializer.status.recordsWritten, 2n);
+      assert.ok(kafka.seeks.some(({ offset }) => offset === 1n));
+      assert.ok(events.some((event) => event.type === 'retry' && event.error === rebalance));
+      assert.deepEqual(
+        events
+          .filter((event) => event.type === 'committed')
+          .map(({ records, written }) => [records, written]),
+        [
+          [1, 1],
+          [1, 1],
+        ],
+      );
+    });
+  }
+});
 
 test('initializes existing uncheckpointed tables through the first commit when enabled', async (t) => {
   const { icebergSchemaForSources } = await import('../dist/schema-mapping.js');
@@ -2374,7 +2787,7 @@ test('initializes existing uncheckpointed tables through the first commit when e
           snapshots: [{ 'snapshot-id': 1, summary: { 'total-records': '4' } }],
           currentSnapshotId: 1,
         });
-        t.mock.method(RestCatalog, 'connect', async () => ({
+        mockCatalogConnect(t, RestCatalog, async () => ({
           async namespaceExists() {
             return true;
           },
@@ -2441,7 +2854,7 @@ test('rechecks the Iceberg checkpoint after a transient row count failure', asyn
     if (counts === 1) throw Object.assign(new Error('temporary read failure'), { code: 'ECONNRESET' });
     return 4n;
   };
-  t.mock.method(RestCatalog, 'connect', async () => ({
+  mockCatalogConnect(t, RestCatalog, async () => ({
     async namespaceExists() {
       return true;
     },
@@ -2487,7 +2900,7 @@ test('creates Iceberg namespace and table, appends rows, and persists source che
       return table;
     },
   };
-  t.mock.method(RestCatalog, 'connect', async (_url, options) => {
+  mockCatalogConnect(t, RestCatalog, async (_url, options) => {
     createdOptions = options;
     return catalog;
   });
@@ -2505,7 +2918,7 @@ test('creates Iceberg namespace and table, appends rows, and persists source che
 test('connects to the Iceberg catalog during run and records connection failures', async (t) => {
   const failure = new Error('catalog connection failed');
   let calls = 0;
-  t.mock.method(RestCatalog, 'connect', async () => {
+  mockCatalogConnect(t, RestCatalog, async () => {
     calls += 1;
     throw failure;
   });
@@ -2526,7 +2939,7 @@ test('reconnects to the Iceberg catalog after a transient failure', async (t) =>
   installRegistry(t);
   const failure = Object.assign(new Error('catalog unavailable'), { code: 'ECONNRESET' });
   let connections = 0;
-  t.mock.method(RestCatalog, 'connect', async () => {
+  mockCatalogConnect(t, RestCatalog, async () => {
     if (++connections === 1) throw failure;
     return {
       async namespaceExists() {
@@ -2570,7 +2983,7 @@ test('recovers concurrent Iceberg namespace and table creation', async (t) => {
       return table;
     },
   };
-  t.mock.method(RestCatalog, 'connect', async () => catalog);
+  mockCatalogConnect(t, RestCatalog, async () => catalog);
   const controller = new AbortController();
   installKafka(t, { controller, batches: [[record()]] });
   installRegistry(t);
@@ -2596,7 +3009,7 @@ test('loads an Iceberg table that appears after startup checks', async (t) => {
       return table;
     },
   };
-  t.mock.method(RestCatalog, 'connect', async () => catalog);
+  mockCatalogConnect(t, RestCatalog, async () => catalog);
   const controller = new AbortController();
   installKafka(t, { controller, batches: [[record()]] });
   installRegistry(t);
@@ -2625,7 +3038,7 @@ test('uses DEFAULT metadata names and preserves null Kafka metadata in Iceberg r
     },
   };
   let catalogOptions;
-  t.mock.method(RestCatalog, 'connect', async (_url, options) => {
+  mockCatalogConnect(t, RestCatalog, async (_url, options) => {
     catalogOptions = options;
     return catalog;
   });
@@ -2697,7 +3110,7 @@ test('rejects an Iceberg schema update that returns the old schema', async (t) =
     properties: { 'tableflow.kafka.topic': 'orders', 'tableflow.kafka.cluster.id': 'tableflow-test-cluster' },
   });
   table.updateSchema = async () => table;
-  t.mock.method(RestCatalog, 'connect', async () => ({
+  mockCatalogConnect(t, RestCatalog, async () => ({
     async namespaceExists() {
       return true;
     },
@@ -2744,7 +3157,7 @@ test('wraps Iceberg write failures and reports failed schema evolution', async (
         return table;
       },
     };
-    t.mock.method(RestCatalog, 'connect', async () => catalog);
+    mockCatalogConnect(t, RestCatalog, async () => catalog);
     installKafka(t, { batches: [[record()]] });
     installRegistry(t);
     const materializer = new TableflowMaterializer({
@@ -2774,7 +3187,7 @@ test('wraps Iceberg write failures and reports failed schema evolution', async (
       return table;
     },
   };
-  t.mock.method(RestCatalog, 'connect', async () => catalog);
+  mockCatalogConnect(t, RestCatalog, async () => catalog);
   installKafka(t, { batches: [[record()]] });
   installRegistry(t);
   const materializer = new TableflowMaterializer(icebergConfig());
@@ -2804,7 +3217,7 @@ test('checkpoints skipped Iceberg records, including append failures', async (t)
         return table;
       },
     };
-    t.mock.method(RestCatalog, 'connect', async () => catalog);
+    mockCatalogConnect(t, RestCatalog, async () => catalog);
     const controller = new AbortController();
     const kafka = installKafka(t, {
       controller,
@@ -2879,7 +3292,7 @@ test('loads Iceberg checkpoints and evolves an existing table', async (t) => {
       return table;
     },
   };
-  t.mock.method(RestCatalog, 'connect', async () => catalog);
+  mockCatalogConnect(t, RestCatalog, async () => catalog);
   const controller = new AbortController();
   const kafka = installKafka(t, { controller, batches: [[record({ offset: 0n }), record({ offset: 2n })]] });
   installRegistry(t, {
@@ -2947,7 +3360,7 @@ test('reloads and merges Iceberg offsets from a concurrent writer before committ
       return table;
     },
   };
-  t.mock.method(RestCatalog, 'connect', async () => catalog);
+  mockCatalogConnect(t, RestCatalog, async () => catalog);
   const controller = new AbortController();
   installKafka(t, { controller, batches: [[record({ offset: 1n })]] });
   installRegistry(t);
@@ -2956,6 +3369,7 @@ test('reloads and merges Iceberg offsets from a concurrent writer before committ
 
   assert.equal(loads, 2);
   const committed = JSON.parse(table.appends[0].options.snapshotSummary['tableflow.kafka.offsets']);
+  assert.equal(table.appends[0].options.expectedSnapshotId, 2);
   assert.deepEqual(committed, [
     { topic: 'orders', partition: 0, nextOffset: '2' },
     { topic: 'orders', partition: 1, nextOffset: '5' },
@@ -2977,8 +3391,10 @@ test('rewinds a batch after an Iceberg commit conflict', async (t) => {
   });
   const append = table.append;
   let attempts = 0;
+  const expectedSnapshotIds = [];
   table.append = async (rows, options) => {
     assert.equal(options.retries, 0);
+    expectedSnapshotIds.push(options.expectedSnapshotId);
     if (++attempts === 1) {
       table.metadata.snapshots.push({
         'snapshot-id': 2,
@@ -2991,7 +3407,7 @@ test('rewinds a batch after an Iceberg commit conflict', async (t) => {
     }
     return append(rows, options);
   };
-  t.mock.method(RestCatalog, 'connect', async () => ({
+  mockCatalogConnect(t, RestCatalog, async () => ({
     async namespaceExists() {
       return true;
     },
@@ -3010,6 +3426,7 @@ test('rewinds a batch after an Iceberg commit conflict', async (t) => {
   installRegistry(t);
   await new TableflowMaterializer(icebergConfig()).run({ signal: controller.signal });
   assert.equal(attempts, 2);
+  assert.deepEqual(expectedSnapshotIds, [1, 2]);
   assert.ok(kafka.seeks.some(({ offset }) => offset === 2n));
   assert.equal(table.appends.length, 1);
   assert.equal(
@@ -3020,7 +3437,7 @@ test('rewinds a batch after an Iceberg commit conflict', async (t) => {
 
 test('retries Kafka offset commits without writing the table again', async (t) => {
   const table = icebergTable(defineSchema([{ name: 'id', type: 'long', required: false }]));
-  t.mock.method(RestCatalog, 'connect', async () => ({
+  mockCatalogConnect(t, RestCatalog, async () => ({
     async namespaceExists() {
       return true;
     },
@@ -3071,7 +3488,7 @@ test('rewinds buffered records when a concurrently created table already contain
     ],
   });
   let existsCalls = 0;
-  t.mock.method(RestCatalog, 'connect', async () => ({
+  mockCatalogConnect(t, RestCatalog, async () => ({
     async namespaceExists() {
       return true;
     },
@@ -3140,7 +3557,7 @@ test('rewinds a batch when an Iceberg schema update observes a newer checkpoint'
     table.metadata['current-snapshot-id'] = 1;
     return table;
   };
-  t.mock.method(RestCatalog, 'connect', async () => ({
+  mockCatalogConnect(t, RestCatalog, async () => ({
     async namespaceExists() {
       return true;
     },
@@ -3205,7 +3622,7 @@ test('restores assigned partitions when an Iceberg checkpoint is rewound', async
           return ++loads === 1 ? before : after;
         },
       };
-      t.mock.method(RestCatalog, 'connect', async () => catalog);
+      mockCatalogConnect(t, RestCatalog, async () => catalog);
       const controller = new AbortController();
       const kafka = installKafka(t, {
         controller,
@@ -3300,7 +3717,7 @@ test('performs Iceberg UPSERT merges, deletes, and checkpoints each batch', asyn
       return table;
     },
   };
-  t.mock.method(RestCatalog, 'connect', async () => catalog);
+  mockCatalogConnect(t, RestCatalog, async () => catalog);
   const controller = new AbortController();
   const kafka = installKafka(t, {
     controller,
@@ -3322,6 +3739,8 @@ test('performs Iceberg UPSERT merges, deletes, and checkpoints each batch', asyn
   assert.equal(kafka.commits.length, 2);
   assert.equal(table.merges.length, 2);
   assert.ok(table.merges[0].options.snapshotSummary);
+  assert.equal(table.merges[0].options.expectedSnapshotId, null);
+  assert.equal(table.merges[1].options.expectedSnapshotId, 0);
   assert.equal(
     table.merges[1].options.snapshotSummary['tableflow.kafka.offsets'],
     '[{"topic":"orders","partition":0,"nextOffset":"4"}]',
@@ -3360,7 +3779,7 @@ test('rejects corrupt Iceberg checkpoints and exercises OAuth and local Delta se
         return table;
       },
     };
-    t.mock.method(RestCatalog, 'connect', async () => catalog);
+    mockCatalogConnect(t, RestCatalog, async () => catalog);
     const kafka = installKafka(t, {});
     const materializer = new TableflowMaterializer(icebergConfig());
     await assert.rejects(materializer.run(), { code: 'KAFKA_RECORD_INVALID' });
@@ -3372,7 +3791,7 @@ test('rejects corrupt Iceberg checkpoints and exercises OAuth and local Delta se
   const oauthConfig = icebergConfig();
   oauthConfig.catalog.oauth2 = { credential: 'secret' };
   let options;
-  t.mock.method(RestCatalog, 'connect', async (_url, value) => {
+  mockCatalogConnect(t, RestCatalog, async (_url, value) => {
     options = value;
     return {
       async namespaceExists() {
@@ -3433,7 +3852,7 @@ test('validates Iceberg snapshot selection and offset recovery decisions', async
         return table;
       },
     };
-    t.mock.method(RestCatalog, 'connect', async () => catalog);
+    mockCatalogConnect(t, RestCatalog, async () => catalog);
     installRegistry(t);
     const materializer = new TableflowMaterializer({
       ...icebergConfig(),

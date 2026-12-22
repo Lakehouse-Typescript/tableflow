@@ -57,6 +57,19 @@ test('checks historical projection and retention across nested types', () => {
   );
 });
 
+test('compares decimal types by precision and scale throughout nested schemas', () => {
+  const table = schema(field('amounts', list(map('decimal(20, 0)'))));
+  const source = schema(field('amounts', list(map('decimal(20,0)'))));
+  assert.equal(sameSchema(table, source), true);
+  assert.equal(schemaAllowsHistoricalProjection(table, source), true);
+  assert.equal(schemaFieldsRetainedInLatest(table, source), true);
+  assert.equal(sameSchema(table, schema(field('amounts', list(map('decimal(20,1)'))))), false);
+  assert.equal(
+    schemaAllowsHistoricalProjection(table, schema(field('amounts', list(map('decimal(19,0)'))))),
+    false,
+  );
+});
+
 test('requires a record when normalizing Protobuf values', () => {
   assert.equal(schemaIsRecord('PROTOBUF', { type: 'record' }), true);
   assert.equal(schemaIsRecord('JSON', { type: ['null', 'object'], properties: {} }), true);

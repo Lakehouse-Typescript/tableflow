@@ -23,7 +23,9 @@ function checkKeys(value: unknown, allowed: readonly string[], path: string): vo
   }
 }
 
-export interface TableflowMaterializerConfig {
+interface TableflowMaterializerBaseConfig {
+  stallTimeoutMs?: number;
+  maxBufferedBytes?: number;
   kafka: KafkaClientOptions & {
     topic: string;
     groupId: string;
@@ -33,41 +35,59 @@ export interface TableflowMaterializerConfig {
     key?: 'AUTO' | 'CONFLUENT' | 'RAW';
     value?: 'AUTO' | 'CONFLUENT' | 'RAW';
   };
-  schemaRegistry: SchemaRegistryClientOptions;
+  schemaRegistry?: SchemaRegistryClientOptions;
+  sourceSchemas?: {
+    key?: TableflowJsonSchemaSource;
+    value?: TableflowJsonSchemaSource;
+  };
   schemaSubjects?: {
     key?: string;
     value?: string;
   };
-  catalog?: {
-    url: string;
-    token?: string;
-    oauth2?: RestCatalogConnectOptions['oauth2'];
-    warehouse?: string;
-    properties?: Readonly<Record<string, string>>;
-    headers?: HeadersInit;
-    allowLocalFileIO?: boolean;
-    fileIO?: NonNullable<RestCatalogConnectOptions['fileIO']>;
-  };
-  delta?: {
-    location: string;
-    fileIO?: DeltaFileIO;
-    allowLocalFileIO?: boolean;
-  };
-  table: {
-    namespace: readonly string[];
-    name?: string;
-    format?: 'ICEBERG' | 'DELTA';
-    writeMode?: 'APPEND' | 'UPSERT';
-    recordFailureStrategy?: 'FAIL' | 'SKIP';
-    metadataColumnNamingScheme?: 'PORTABLE' | 'DEFAULT';
-    allowUncheckpointedExistingTable?: boolean;
-    batch?: {
-      maxRecords?: number;
-      maxWaitMs?: number;
-    };
-  };
-  consumer?: Omit<KafkaConsumerOptions, 'groupId' | 'autoOffsetReset'>;
+  consumer?: Omit<
+    KafkaConsumerOptions,
+    'groupId' | 'autoOffsetReset' | 'enableAutoCommit' | 'autoCommitIntervalMs'
+  >;
 }
+
+interface TableflowCatalogConfig {
+  url: string;
+  token?: string;
+  oauth2?: RestCatalogConnectOptions['oauth2'];
+  warehouse?: string;
+  properties?: Readonly<Record<string, string>>;
+  headers?: HeadersInit;
+  allowLocalFileIO?: boolean;
+  fileIO?: NonNullable<RestCatalogConnectOptions['fileIO']>;
+}
+
+type TableflowDeltaConfig = { location: string } & (
+  { fileIO: DeltaFileIO; allowLocalFileIO?: boolean } | { fileIO?: never; allowLocalFileIO: true }
+);
+
+interface TableflowTableConfig {
+  namespace: readonly string[];
+  name?: string;
+  writeMode?: 'APPEND' | 'UPSERT';
+  icebergMergeOnRead?: boolean;
+  recordFailureStrategy?: 'FAIL' | 'SKIP';
+  metadataColumnNamingScheme?: 'PORTABLE' | 'DEFAULT';
+  allowUncheckpointedExistingTable?: boolean;
+  batch?: {
+    maxRecords?: number;
+    maxBytes?: number;
+    maxWaitMs?: number;
+  };
+}
+
+export type TableflowMaterializerConfig = TableflowMaterializerBaseConfig &
+  (
+    | { table: TableflowTableConfig & { format?: 'ICEBERG' }; catalog: TableflowCatalogConfig; delta?: never }
+    | { table: TableflowTableConfig & { format: 'DELTA' }; delta: TableflowDeltaConfig; catalog?: never }
+  );
+
+export type TableflowJsonSchemaSource =
+  { type: 'JSON'; schema: Record<string, unknown> } | { type: 'JSON_SAMPLE'; samples: readonly unknown[] };
 
 export function validateConfig(input: TableflowMaterializerConfig): TableflowMaterializerConfig {
   if (!isRecord(input)) {
@@ -75,9 +95,35 @@ export function validateConfig(input: TableflowMaterializerConfig): TableflowMat
   }
   checkKeys(
     input,
-    ['kafka', 'wireFormat', 'schemaRegistry', 'schemaSubjects', 'catalog', 'delta', 'table', 'consumer'],
+    [
+      'stallTimeoutMs',
+      'maxBufferedBytes',
+      'kafka',
+      'wireFormat',
+      'schemaRegistry',
+      'sourceSchemas',
+      'schemaSubjects',
+      'catalog',
+      'delta',
+      'table',
+      'consumer',
+    ],
     '',
   );
+  if (
+    input.stallTimeoutMs !== undefined &&
+    (!Number.isSafeInteger(input.stallTimeoutMs) ||
+      input.stallTimeoutMs < 0 ||
+      input.stallTimeoutMs > MAX_TIMER_MS)
+  ) {
+    throw new TableflowError('INVALID_CONFIG', `stallTimeoutMs must be between 0 and ${MAX_TIMER_MS}`);
+  }
+  if (
+    input.maxBufferedBytes !== undefined &&
+    (!Number.isSafeInteger(input.maxBufferedBytes) || input.maxBufferedBytes < 1)
+  ) {
+    throw new TableflowError('INVALID_CONFIG', 'maxBufferedBytes must be a positive safe integer');
+  }
   checkKeys(
     input.kafka,
     [
@@ -133,6 +179,7 @@ export function validateConfig(input: TableflowMaterializerConfig): TableflowMat
       'name',
       'format',
       'writeMode',
+      'icebergMergeOnRead',
       'recordFailureStrategy',
       'metadataColumnNamingScheme',
       'allowUncheckpointedExistingTable',
@@ -140,7 +187,7 @@ export function validateConfig(input: TableflowMaterializerConfig): TableflowMat
     ],
     'table.',
   );
-  checkKeys(input.table?.batch, ['maxRecords', 'maxWaitMs'], 'table.batch.');
+  checkKeys(input.table?.batch, ['maxRecords', 'maxBytes', 'maxWaitMs'], 'table.batch.');
   checkKeys(
     input.consumer,
     [
@@ -156,7 +203,10 @@ export function validateConfig(input: TableflowMaterializerConfig): TableflowMat
       'fetchMinBytes',
       'fetchMaxBytes',
       'partitionFetchMaxBytes',
+      'maxPollRecords',
+      'maxPollIntervalMs',
       'isolationLevel',
+      'enableAutoCommit',
       'autoCommitIntervalMs',
     ],
     'consumer.',
@@ -185,17 +235,25 @@ export function validateConfig(input: TableflowMaterializerConfig): TableflowMat
   if (input.consumer !== undefined && !isRecord(input.consumer)) {
     throw new TableflowError('INVALID_CONFIG', 'Consumer options must be an object');
   }
-  if (input.consumer?.autoCommitIntervalMs !== undefined) {
+  const consumerOptions: unknown = input.consumer;
+  if (
+    isRecord(consumerOptions) &&
+    (consumerOptions['autoCommitIntervalMs'] !== undefined ||
+      consumerOptions['enableAutoCommit'] !== undefined)
+  ) {
     throw new TableflowError(
       'INVALID_CONFIG',
-      'Disable consumer.autoCommitIntervalMs; Tableflow commits Kafka offsets after table writes',
+      'Tableflow controls Kafka commits. Leave consumer.autoCommitIntervalMs and consumer.enableAutoCommit unset',
     );
   }
-  if (!isRecord(input.schemaRegistry) || !isNonEmptyString(input.schemaRegistry.baseUrl)) {
+  if (
+    input.schemaRegistry !== undefined &&
+    (!isRecord(input.schemaRegistry) || !isNonEmptyString(input.schemaRegistry.baseUrl))
+  ) {
     throw new TableflowError('INVALID_CONFIG', 'Configure a Schema Registry URL');
   }
   if (
-    input.schemaRegistry.timeoutMs !== undefined &&
+    input.schemaRegistry?.timeoutMs !== undefined &&
     (!Number.isSafeInteger(input.schemaRegistry.timeoutMs) ||
       input.schemaRegistry.timeoutMs < 1 ||
       input.schemaRegistry.timeoutMs > MAX_TIMER_MS)
@@ -206,7 +264,7 @@ export function validateConfig(input: TableflowMaterializerConfig): TableflowMat
     );
   }
   if (
-    input.schemaRegistry.maxRetries !== undefined &&
+    input.schemaRegistry?.maxRetries !== undefined &&
     (!Number.isSafeInteger(input.schemaRegistry.maxRetries) ||
       input.schemaRegistry.maxRetries < 0 ||
       input.schemaRegistry.maxRetries > 10)
@@ -214,7 +272,7 @@ export function validateConfig(input: TableflowMaterializerConfig): TableflowMat
     throw new TableflowError('INVALID_CONFIG', 'Schema Registry maxRetries must be an integer from 0 to 10');
   }
   if (
-    input.schemaRegistry.latestSchemaCacheMs !== undefined &&
+    input.schemaRegistry?.latestSchemaCacheMs !== undefined &&
     (!Number.isSafeInteger(input.schemaRegistry.latestSchemaCacheMs) ||
       input.schemaRegistry.latestSchemaCacheMs < 0)
   ) {
@@ -234,6 +292,50 @@ export function validateConfig(input: TableflowMaterializerConfig): TableflowMat
       throw new TableflowError('INVALID_CONFIG', `Kafka ${role} wire format must be AUTO, CONFLUENT, or RAW`);
     }
   }
+  if (input.sourceSchemas !== undefined && !isRecord(input.sourceSchemas)) {
+    throw new TableflowError('INVALID_CONFIG', 'sourceSchemas must be an object');
+  }
+  for (const [role, source] of Object.entries(input.sourceSchemas ?? {})) {
+    if (role !== 'key' && role !== 'value') {
+      throw new TableflowError('INVALID_CONFIG', `Unknown source schema role '${role}'`);
+    }
+    if (!isRecord(source) || (source.type !== 'JSON' && source.type !== 'JSON_SAMPLE')) {
+      throw new TableflowError('INVALID_CONFIG', `sourceSchemas.${role} must be JSON or JSON_SAMPLE`);
+    }
+    checkKeys(
+      source,
+      source.type === 'JSON' ? ['type', 'schema'] : ['type', 'samples'],
+      `sourceSchemas.${role}.`,
+    );
+    if (source.type === 'JSON' && !isRecord(source.schema)) {
+      throw new TableflowError('INVALID_CONFIG', `sourceSchemas.${role}.schema must be a JSON Schema object`);
+    }
+    if (
+      source.type === 'JSON_SAMPLE' &&
+      (!Array.isArray(source.samples) || source.samples.length === 0 || source.samples.length > 1_000)
+    ) {
+      throw new TableflowError(
+        'INVALID_CONFIG',
+        `sourceSchemas.${role}.samples must contain 1 to 1000 objects`,
+      );
+    }
+    if (input.wireFormat?.[role] === 'CONFLUENT') {
+      throw new TableflowError('INVALID_CONFIG', `sourceSchemas.${role} requires a raw JSON wire format`);
+    }
+  }
+  if (!input.schemaRegistry && !input.sourceSchemas?.value) {
+    throw new TableflowError('INVALID_CONFIG', 'Configure a Schema Registry URL or sourceSchemas.value');
+  }
+  if (
+    !input.schemaRegistry &&
+    !input.sourceSchemas?.key &&
+    (input.wireFormat?.key === 'RAW' || input.wireFormat?.key === 'CONFLUENT')
+  ) {
+    throw new TableflowError(
+      'INVALID_CONFIG',
+      'Configure a key schema or a Schema Registry URL for this wire format',
+    );
+  }
   if (input.schemaSubjects !== undefined && !isRecord(input.schemaSubjects)) {
     throw new TableflowError('INVALID_CONFIG', 'schemaSubjects must be an object');
   }
@@ -243,6 +345,9 @@ export function validateConfig(input: TableflowMaterializerConfig): TableflowMat
     }
     if (!isNonEmptyString(subject)) {
       throw new TableflowError('INVALID_CONFIG', `Schema Registry ${role} subject must be non-empty`);
+    }
+    if (!input.schemaRegistry || input.sourceSchemas?.[role as 'key' | 'value']) {
+      throw new TableflowError('INVALID_CONFIG', `schemaSubjects.${role} requires a registry schema`);
     }
   }
   if (
@@ -262,6 +367,15 @@ export function validateConfig(input: TableflowMaterializerConfig): TableflowMat
     input.table.writeMode !== 'UPSERT'
   ) {
     throw new TableflowError('INVALID_CONFIG', 'Table write mode must be APPEND or UPSERT');
+  }
+  if (input.table.icebergMergeOnRead !== undefined && typeof input.table.icebergMergeOnRead !== 'boolean') {
+    throw new TableflowError('INVALID_CONFIG', 'table.icebergMergeOnRead must be a boolean');
+  }
+  if (
+    input.table.icebergMergeOnRead &&
+    ((input.table.format ?? 'ICEBERG') !== 'ICEBERG' || input.table.writeMode !== 'UPSERT')
+  ) {
+    throw new TableflowError('INVALID_CONFIG', 'table.icebergMergeOnRead requires Iceberg UPSERT');
   }
   if (
     input.table.recordFailureStrategy !== undefined &&
@@ -286,10 +400,16 @@ export function validateConfig(input: TableflowMaterializerConfig): TableflowMat
     throw new TableflowError('INVALID_CONFIG', 'table.batch.maxRecords must be a positive integer');
   }
   if (
-    input.table.batch?.maxWaitMs !== undefined &&
-    (!Number.isSafeInteger(input.table.batch.maxWaitMs) || input.table.batch.maxWaitMs < 1)
+    input.table.batch?.maxBytes !== undefined &&
+    (!Number.isSafeInteger(input.table.batch.maxBytes) || input.table.batch.maxBytes < 1)
   ) {
-    throw new TableflowError('INVALID_CONFIG', 'table.batch.maxWaitMs must be a positive integer');
+    throw new TableflowError('INVALID_CONFIG', 'table.batch.maxBytes must be a positive integer');
+  }
+  if (
+    input.table.batch?.maxWaitMs !== undefined &&
+    (!Number.isSafeInteger(input.table.batch.maxWaitMs) || input.table.batch.maxWaitMs < 0)
+  ) {
+    throw new TableflowError('INVALID_CONFIG', 'table.batch.maxWaitMs must be a non-negative integer');
   }
   if (
     input.table.metadataColumnNamingScheme !== undefined &&
@@ -306,10 +426,19 @@ export function validateConfig(input: TableflowMaterializerConfig): TableflowMat
     throw new TableflowError('INVALID_CONFIG', 'Table format must be ICEBERG or DELTA');
   }
   if ((input.table.format ?? 'ICEBERG') === 'ICEBERG') {
+    if (input.delta !== undefined) {
+      throw new TableflowError('INVALID_CONFIG', 'Delta configuration requires table.format DELTA');
+    }
     if (!isRecord(input.catalog) || !isNonEmptyString(input.catalog.url)) {
       throw new TableflowError('INVALID_CONFIG', 'Configure an Iceberg REST catalog URL');
     }
   } else {
+    if (input.catalog !== undefined) {
+      throw new TableflowError(
+        'INVALID_CONFIG',
+        'Iceberg catalog configuration requires table.format ICEBERG',
+      );
+    }
     if (!isRecord(input.delta) || !isNonEmptyString(input.delta.location)) {
       throw new TableflowError('INVALID_CONFIG', 'Configure a Delta table location');
     }
