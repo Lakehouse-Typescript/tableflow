@@ -342,15 +342,50 @@ function hasTimestampWithoutTimezone(type: IcebergType): boolean {
   return hasTimestampWithoutTimezone(type.key) || hasTimestampWithoutTimezone(type.value);
 }
 
+// Features that a legacy writer version supports without listing them. Supporting one
+// does not activate it: validateDeltaCapabilities rejects tables that use one.
+const legacyWriterFeatures = new Map([
+  ['appendOnly', 2],
+  ['invariants', 2],
+  ['checkConstraints', 3],
+  ['changeDataFeed', 4],
+  ['generatedColumns', 4],
+  ['columnMapping', 5],
+  ['identityColumns', 6],
+]);
+
 function protocolForSchema(current: DeltaProtocol | undefined, schema: Schema): DeltaProtocol {
   if (!schema.fields.some((field) => hasTimestampWithoutTimezone(field.type))) {
     return current ?? { minReaderVersion: 1, minWriterVersion: 2 };
   }
+  if (!current) {
+    return {
+      minReaderVersion: 3,
+      minWriterVersion: 7,
+      readerFeatures: ['timestampNtz'],
+      writerFeatures: ['timestampNtz'],
+    };
+  }
+  if (current.readerFeatures?.includes('timestampNtz') && current.writerFeatures?.includes('timestampNtz')) {
+    return current;
+  }
+  // Version 3/7 supports only what it lists, so an upgrade must name everything the
+  // legacy version implied. Otherwise other writers would stop honoring those settings.
+  const readerFeatures = new Set(current.readerFeatures);
+  if (current.minReaderVersion === 2) readerFeatures.add('columnMapping');
+  readerFeatures.add('timestampNtz');
+  const writerFeatures = new Set(current.writerFeatures);
+  if (current.minWriterVersion < 7) {
+    for (const [feature, version] of legacyWriterFeatures) {
+      if (version <= current.minWriterVersion) writerFeatures.add(feature);
+    }
+  }
+  for (const feature of readerFeatures) writerFeatures.add(feature);
   return {
-    minReaderVersion: Math.max(3, current?.minReaderVersion ?? 1),
-    minWriterVersion: Math.max(7, current?.minWriterVersion ?? 2),
-    readerFeatures: [...new Set([...(current?.readerFeatures ?? []), 'timestampNtz'])],
-    writerFeatures: [...new Set([...(current?.writerFeatures ?? []), 'timestampNtz'])],
+    minReaderVersion: 3,
+    minWriterVersion: 7,
+    readerFeatures: [...readerFeatures],
+    writerFeatures: [...writerFeatures],
   };
 }
 
@@ -666,12 +701,19 @@ function validateDeltaCapabilities(snapshot: {
     writerFeatures.length === 0 &&
     ((protocol.minReaderVersion === 1 && protocol.minWriterVersion >= 2 && protocol.minWriterVersion <= 4) ||
       (protocol.minReaderVersion === 2 && protocol.minWriterVersion >= 5 && protocol.minWriterVersion <= 6));
+  // Reader versions 1 and 2 list no features; version 2 implies column mapping.
+  const readerSupports = (feature: string) =>
+    readerFeatures.includes(feature) || (protocol.minReaderVersion === 2 && feature === 'columnMapping');
   const featureProtocol =
     protocol.minWriterVersion === 7 &&
-    (protocol.minReaderVersion === 2 || protocol.minReaderVersion === 3) &&
-    readerFeatures.every((feature) => feature === 'timestampNtz') &&
-    writerFeatures.every((feature) => feature === 'timestampNtz' || feature === 'appendOnly') &&
-    readerFeatures.includes('timestampNtz') === writerFeatures.includes('timestampNtz');
+    protocol.minReaderVersion >= 1 &&
+    protocol.minReaderVersion <= 3 &&
+    readerFeatures.every((feature) => writerFeatures.includes(feature)) &&
+    writerFeatures.every((feature) =>
+      feature === 'timestampNtz' || feature === 'columnMapping'
+        ? readerSupports(feature)
+        : legacyWriterFeatures.has(feature),
+    );
   if (!legacyProtocol && !featureProtocol) {
     throw new TableflowError(
       'SCHEMA_UNSUPPORTED',
@@ -1394,10 +1436,7 @@ export class DeltaTableWriter {
     return this.#commitWithRetry(
       checkpoint,
       async (snapshot) => {
-        if (
-          deltaBooleanProperty(snapshot.metadata.configuration, 'delta.appendOnly') ||
-          snapshot.protocol.writerFeatures?.includes('appendOnly')
-        ) {
+        if (deltaBooleanProperty(snapshot.metadata.configuration, 'delta.appendOnly')) {
           throw new TableflowError(
             'SCHEMA_UNSUPPORTED',
             'Delta append-only tables do not accept UPSERT writes',
@@ -2200,7 +2239,8 @@ export class DeltaTableWriter {
     const path = `part-${randomUUID()}.parquet`;
     const fullPath = tablePath(this.#location, path);
     await this.#fileIO.write(fullPath, bytes, signal);
-    const stats = statsColumns ? mergeStats(rows, statsColumns) : undefined;
+    const stats =
+      (statsColumns && mergeStats(rows, statsColumns)) ?? JSON.stringify({ numRecords: rows.length });
     return {
       fullPath,
       add: {
@@ -2209,7 +2249,7 @@ export class DeltaTableWriter {
         size: bytes.byteLength,
         modificationTime: Date.now(),
         dataChange: true,
-        ...(stats !== undefined && { stats }),
+        stats,
         ...(bucket !== undefined && { tags: { [MERGE_BUCKET_TAG]: String(bucket) } }),
       },
     };

@@ -247,6 +247,17 @@ function addCommit(files, version, actions) {
   files.set(logPath(version), bytes(`${actions.map((action) => JSON.stringify(action)).join('\n')}\n`));
 }
 
+/** Edit the actions of an existing commit in place. */
+function rewriteCommit(files, version, edit) {
+  const actions = new TextDecoder()
+    .decode(files.get(logPath(version)))
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+  for (const action of actions) edit(action);
+  addCommit(files, version, actions);
+}
+
 function addCheckpoint(files, version, rows) {
   const checkpointPath = `${location}/_delta_log/${String(version).padStart(20, '0')}.checkpoint.parquet`;
   files.set(checkpointPath, encodeParquet(checkpointSchema, rows));
@@ -604,6 +615,128 @@ test('encodes nested Delta Parquet types and enables timestamp-without-timezone 
   );
   assert.equal(snapshot.activeFiles.length, 1);
   assert.ok((await io.read(`${location}/${snapshot.activeFiles[0].path}`)).byteLength > 0);
+});
+
+test('upgrades a legacy protocol without dropping the features it implied', async () => {
+  const withTimestamp = defineSchema([
+    ...schema.fields.map(({ name, type, required }) => ({ name, type, required })),
+    { name: 'at', type: 'timestamp', required: false },
+  ]);
+  const legacy = ['appendOnly', 'invariants', 'checkConstraints', 'changeDataFeed', 'generatedColumns'];
+  for (const [before, readerFeatures, writerFeatures] of [
+    [{ minReaderVersion: 1, minWriterVersion: 2 }, [], legacy.slice(0, 2)],
+    [{ minReaderVersion: 1, minWriterVersion: 3 }, [], legacy.slice(0, 3)],
+    [{ minReaderVersion: 1, minWriterVersion: 4 }, [], legacy],
+    [{ minReaderVersion: 2, minWriterVersion: 5 }, ['columnMapping'], [...legacy, 'columnMapping']],
+    [
+      { minReaderVersion: 2, minWriterVersion: 6 },
+      ['columnMapping'],
+      [...legacy, 'columnMapping', 'identityColumns'],
+    ],
+    [{ minReaderVersion: 1, minWriterVersion: 7, writerFeatures: ['appendOnly'] }, [], ['appendOnly']],
+  ]) {
+    const { io, files } = memoryFileIO();
+    await writerFor(io).ensureSchema(schema);
+    rewriteCommit(files, 0, (action) => {
+      if (action.protocol) action.protocol = before;
+    });
+    const upgraded = await writerFor(io).ensureSchema(withTimestamp);
+    assert.deepEqual(
+      upgraded.protocol,
+      {
+        minReaderVersion: 3,
+        minWriterVersion: 7,
+        readerFeatures: [...readerFeatures, 'timestampNtz'],
+        writerFeatures: [...writerFeatures, 'timestampNtz'],
+      },
+      `from ${before.minReaderVersion}/${before.minWriterVersion}`,
+    );
+    // The upgraded table stays writable, and another upgrade has nothing left to change.
+    const appended = await writerFor(io).append([{ cflt_key: 'k', partition: 0, value: 'v' }], checkpoint(1));
+    assert.deepEqual(appended.protocol, upgraded.protocol);
+  }
+});
+
+test('treats a listed table feature as inactive until table metadata uses it', async () => {
+  const upsert = (writer) =>
+    writer.upsert(
+      [{ cflt_key: 'k', partition: 0, value: 'v' }],
+      [],
+      ['cflt_key', 'partition'],
+      checkpoint(1),
+    );
+  const writerFeatures = ['appendOnly', 'invariants', 'checkConstraints', 'changeDataFeed'];
+  const tableWith = async (protocol, configuration = {}) => {
+    const { io, files } = memoryFileIO();
+    await writerFor(io).ensureSchema(schema);
+    rewriteCommit(files, 0, (action) => {
+      if (action.protocol) action.protocol = protocol;
+      if (action.metaData) Object.assign(action.metaData.configuration, configuration);
+    });
+    return writerFor(io);
+  };
+
+  for (const protocol of [
+    { minReaderVersion: 1, minWriterVersion: 7, writerFeatures },
+    { minReaderVersion: 2, minWriterVersion: 7, writerFeatures: [...writerFeatures, 'columnMapping'] },
+    { minReaderVersion: 3, minWriterVersion: 7, readerFeatures: [], writerFeatures },
+  ]) {
+    assert.equal((await upsert(await tableWith(protocol))).activeFiles.length, 1);
+    await assert.rejects(upsert(await tableWith(protocol, { 'delta.appendOnly': 'true' })), {
+      code: 'SCHEMA_UNSUPPORTED',
+      message: /append-only/u,
+    });
+    await assert.rejects(upsert(await tableWith(protocol, { 'delta.constraints.id': 'id > 0' })), {
+      code: 'SCHEMA_UNSUPPORTED',
+      message: /column constraints/u,
+    });
+  }
+
+  for (const protocol of [
+    // A feature this writer does not implement.
+    { minReaderVersion: 1, minWriterVersion: 7, writerFeatures: ['rowTracking'] },
+    {
+      minReaderVersion: 3,
+      minWriterVersion: 7,
+      readerFeatures: ['v2Checkpoint'],
+      writerFeatures: ['v2Checkpoint'],
+    },
+    // Reader features must be supported on both sides of the protocol.
+    { minReaderVersion: 1, minWriterVersion: 7, writerFeatures: ['columnMapping'] },
+    { minReaderVersion: 2, minWriterVersion: 7, writerFeatures: ['timestampNtz'] },
+    { minReaderVersion: 3, minWriterVersion: 7, readerFeatures: ['timestampNtz'], writerFeatures: [] },
+    { minReaderVersion: 3, minWriterVersion: 7, readerFeatures: [], writerFeatures: ['timestampNtz'] },
+  ]) {
+    await assert.rejects(async () => upsert(await tableWith(protocol)), {
+      code: 'SCHEMA_UNSUPPORTED',
+      message: /outside the materializer's writer profile/u,
+    });
+  }
+});
+
+test('records the row count of appended files', async () => {
+  const { io } = memoryFileIO();
+  const writer = writerFor(io);
+  await writer.ensureSchema(schema);
+  const snapshot = await writer.append(
+    [
+      { cflt_key: 'a', partition: 0, value: 'first' },
+      { cflt_key: 'b', partition: 0, value: 'second' },
+    ],
+    checkpoint(2),
+  );
+  assert.deepEqual(JSON.parse(snapshot.activeFiles[0].stats), { numRecords: 2 });
+  // A file with only a row count proves nothing about its keys, so UPSERT still reads it.
+  const updated = await writer.upsert(
+    [{ cflt_key: 'a', partition: 0, value: 'changed' }],
+    [],
+    ['cflt_key', 'partition'],
+    checkpoint(3),
+  );
+  assert.equal(
+    updated.activeFiles.reduce((total, file) => total + JSON.parse(file.stats).numRecords, 0),
+    2,
+  );
 });
 
 test('validates writer configuration and reports missing or failed logs', async () => {
