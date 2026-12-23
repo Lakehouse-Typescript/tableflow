@@ -26,3 +26,24 @@ test('decodes nullable fields from Confluent Python AvroSerializer', () => {
     assert.equal(decoded.value.name, name);
   }
 });
+
+test('decodes raw and framed Avro strings from padded Uint8Array views', () => {
+  const citySchema = JSON.stringify({
+    type: 'record',
+    name: 'City',
+    fields: [
+      { name: 'id', type: 'int' },
+      { name: 'label', type: 'string' },
+    ],
+  });
+  for (const label of ['Paris', '', '東京\0😀', 'e\u0301']) {
+    const text = new TextEncoder().encode(label);
+    const bytes = Uint8Array.of(255, 0, 0, 0, 0, 1, 84, text.length * 2, ...text, 255);
+    for (const framed of [true, false]) {
+      const input = bytes.subarray(framed ? 1 : 6, -1);
+      const { value } = decodeConfluentAvro(input, { schema: citySchema }, framed);
+      assert.equal(value.id, 42);
+      assert.equal(value.label, label);
+    }
+  }
+});

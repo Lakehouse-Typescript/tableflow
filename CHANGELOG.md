@@ -7,6 +7,8 @@
 - Decode Confluent frames locally and use the published Avro and Protobuf codecs.
 - Check registered schema transitions before applying supported table evolution.
 - Preserve Avro strings, map keys, and binary and floating-point values from Kafka byte views.
+  Version 0.2.1 could store Avro strings as comma-separated byte values.
+  Upgrading preserves existing rows. [Replay affected records](docs/materialization.md#rebuild-avro-rows-written-by-021) to restore the original strings.
 - Reconcile Iceberg checkpoints during concurrent writes and recover Kafka group membership changes.
 - Compare Iceberg decimal types by precision and scale.
 - Validate Unicode and report Kafka coordinates for invalid records. Skip confirmed missing schema IDs in `SKIP` mode.

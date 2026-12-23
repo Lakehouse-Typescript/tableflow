@@ -86,6 +86,27 @@ Set `table.metadataColumnNamingScheme` to `DEFAULT` to use the `$$topic`,
 
 ## Checkpoints and restart
 
+### Rebuild Avro rows written by 0.2.1
+
+Compare stored strings with the original Kafka records. For example, version
+0.2.1 could write `Paris` as `84,10,80,97,114,105,115` while reporting a
+successful commit. Version 0.3.0 resumes at the saved checkpoint, so earlier
+rows keep their stored values.
+
+1. Confirm that Kafka retains the required history for each partition and that
+   the original schemas are available. Recover any missing history from an
+   archive or the source system before rebuilding.
+2. Run 0.3.0 with a fresh `kafka.groupId` and a separate empty destination
+   with its own storage location. Keep the original topic, schema settings,
+   and write mode. The new materializer starts at the earliest available offsets.
+3. Compare both outputs at the same partition offsets. Verify strings against
+   the source by partition and offset for APPEND, or by partition and key for
+   UPSERT, accounting for updates and tombstones.
+4. Switch readers once the replacement has caught up and passed verification.
+   Keep the original table available for rollback.
+
+### Restart behavior
+
 Tableflow writes table data and its per-partition source offsets before
 committing Kafka consumer offsets. Polls are committed in batches within the
 record and estimated byte limits. UPSERT also collects ready polls for up to
