@@ -7,6 +7,7 @@ import test from 'node:test';
 import { Kafka, logLevel } from 'kafkajs';
 import { decodeParquet } from 'iceberg-typescript/parquet';
 import { DeltaTableWriter } from '../dist/delta-table.js';
+import { TableflowMaterializer } from '../dist/materializer.js';
 import {
   materializeUntil,
   partitions,
@@ -413,4 +414,60 @@ test('preserves Avro values in Iceberg and Delta tables', { timeout: 120_000 }, 
     assert.equal(Number(row.amount), 12.34);
     assert.equal(row.uuid, '550e8400-e29b-41d4-a716-446655440000');
   }
+});
+
+test('resumes idle partitions where the first worker started', { timeout: 120_000 }, async (t) => {
+  const stack = await startLocalStack();
+  t.after(() => stack.close());
+  const { topic } = stack.config.kafka;
+  const probe = stack.client.consumer({ groupId: 'position-support' });
+  const supported = typeof probe.position === 'function';
+  await probe.close();
+  if (!supported) return t.skip('This kafka-platform release has no position()');
+
+  let nextId = 0;
+  const send = (partition) => {
+    const id = nextId++;
+    const message = { partition, value: JSON.stringify({ id, amount: 1 }) };
+    return stack.client.send({ topic, messages: [message] }).then(() => id);
+  };
+  // Runs one worker until it commits, calling `produce` until then.
+  const materialize = async (produce) => {
+    const controller = new AbortController();
+    const config = { ...stack.config, kafka: { ...stack.config.kafka, autoOffsetReset: 'latest' } };
+    const worker = new TableflowMaterializer(config, {
+      onEvent: (event) => event.type === 'committed' && controller.abort(),
+    });
+    const running = worker.run({ signal: controller.signal });
+    while (!controller.signal.aborted && worker.status.state !== 'failed') {
+      await Promise.race([running, delay(250)]);
+      if (!controller.signal.aborted) await produce();
+    }
+    await running;
+  };
+
+  // The topic has history in every partition that a "latest" worker must not load.
+  const history = new Set();
+  for (let partition = 0; partition < partitions; partition += 1) history.add(await send(partition));
+  await materialize(() => send(0));
+  // Partitions 1 and 2 stayed idle, and receive their first records while no worker runs.
+  const expected = [await send(1), await send(2)];
+  await materialize(async () => {});
+
+  const ids = new Map();
+  for await (const row of (await stack.readTable()).scan()) {
+    ids.set(Number(row.id), Number(row.cflt_metadata_partition));
+  }
+  assert.deepEqual(
+    [...ids.keys()].filter((id) => history.has(id)),
+    [],
+    'Loaded records from before the first start',
+  );
+  assert.deepEqual(
+    [...ids]
+      .filter(([, partition]) => partition !== 0)
+      .map(([id]) => id)
+      .sort((a, b) => a - b),
+    expected,
+  );
 });

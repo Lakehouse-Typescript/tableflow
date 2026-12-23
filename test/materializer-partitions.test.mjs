@@ -1,0 +1,430 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { RestCatalog } from 'iceberg-typescript';
+import { decodeParquet } from 'iceberg-typescript/parquet';
+import { KafkaBrokerError } from 'kafka-platform/client';
+import { DeltaTableWriter } from '../dist/delta-table.js';
+import { TableflowMaterializer } from '../dist/materializer.js';
+import { icebergSchemaForSources } from '../dist/schema-mapping.js';
+import { metadataNames } from '../dist/table-schema.js';
+import { installPartitionedKafka } from './support/partitioned-kafka.mjs';
+import { mockCatalogConnect } from './support/transactional-catalog.mjs';
+
+const location = '/warehouse/orders';
+const jsonSchema = {
+  type: 'object',
+  properties: { id: { type: 'integer' } },
+  required: ['id'],
+  additionalProperties: false,
+};
+
+function memoryFileIO() {
+  const files = new Map();
+  return {
+    files,
+    async read(path) {
+      if (!files.has(path)) throw Object.assign(new Error(`ENOENT: ${path}`), { code: 'ENOENT' });
+      return Uint8Array.from(files.get(path));
+    },
+    async write(path, bytes) {
+      files.set(path, Uint8Array.from(bytes));
+    },
+    async writeIfAbsent(path, bytes) {
+      if (files.has(path)) return false;
+      files.set(path, Uint8Array.from(bytes));
+      return true;
+    },
+    async delete(path) {
+      files.delete(path);
+    },
+    async *listFiles(directory) {
+      const found = [...files.keys()].filter((path) => path.startsWith(`${directory}/`));
+      if (found.length === 0) throw Object.assign(new Error(`ENOENT: ${directory}`), { code: 'ENOENT' });
+      for (const path of found) yield { path, lastModifiedMs: 0 };
+    },
+  };
+}
+
+function config(fileIO, { kafka = {}, table = {}, ...overrides } = {}) {
+  return {
+    kafka: { brokers: ['localhost:9092'], topic: 'orders', groupId: 'orders-table', ...kafka },
+    sourceSchemas: { value: { type: 'JSON', schema: jsonSchema } },
+    delta: { location, fileIO },
+    table: { namespace: ['kafka'], format: 'DELTA', ...table },
+    ...overrides,
+  };
+}
+
+function writer(fileIO, groupId = 'orders-table') {
+  return new DeltaTableWriter({
+    location,
+    fileIO,
+    appId: `tableflow:orders:${groupId}`,
+    sourceTopic: 'orders',
+    sourceClusterId: 'cluster',
+    allowUncheckpointedExistingTable: true,
+  });
+}
+
+const rowSchema = icebergSchemaForSources(
+  undefined,
+  { format: 'JSON', schema: jsonSchema },
+  metadataNames('PORTABLE'),
+  true,
+);
+
+function row(partition, offset, id) {
+  return {
+    id: BigInt(id),
+    cflt_key: null,
+    cflt_metadata_topic: 'orders',
+    cflt_metadata_partition: partition,
+    cflt_metadata_offset: BigInt(offset),
+    cflt_metadata_timestamp: null,
+    cflt_metadata_leader_epoch: null,
+  };
+}
+
+const offsets = (entries) =>
+  new Map(
+    Object.entries(entries).map(([partition, nextOffset]) => [
+      `orders\u0000${partition}`,
+      { topic: 'orders', partition: Number(partition), nextOffset: BigInt(nextOffset) },
+    ]),
+  );
+
+/** Read every row back from the table, as `partition:offset`. */
+async function tableCoordinates(fileIO) {
+  const snapshot = await writer(fileIO).load();
+  const coordinates = [];
+  for (const file of snapshot.activeFiles) {
+    for (const item of await decodeParquet(await fileIO.read(`${location}/${file.path}`), rowSchema)) {
+      coordinates.push(`${item.cflt_metadata_partition}:${item.cflt_metadata_offset}`);
+    }
+  }
+  return coordinates.sort();
+}
+
+/** An Iceberg catalog holding one table, which a test can recreate or commit to directly. */
+function icebergWarehouse(t) {
+  let table;
+  let created = 0;
+  const summaryKey = 'tableflow.kafka.offsets';
+  const createTable = (schema) => {
+    const properties = {};
+    const rows = [];
+    created += 1;
+    return {
+      schema,
+      rows,
+      metadata: { 'format-version': 2, 'table-uuid': `table-${created}`, snapshots: [] },
+      properties: () => properties,
+      async updateProperties(values) {
+        Object.assign(properties, values);
+        return this;
+      },
+      async updateSchema(update) {
+        update({ unionByNameWith: (next) => (this.schema = next) });
+        return this;
+      },
+      async append(added, { snapshotSummary = {} } = {}) {
+        rows.push(...added);
+        const id = this.metadata.snapshots.length + 1;
+        const summary = { ...snapshotSummary, 'total-records': String(rows.length) };
+        this.metadata = {
+          ...this.metadata,
+          snapshots: [...this.metadata.snapshots, { 'snapshot-id': id, summary }],
+          'current-snapshot-id': id,
+        };
+        return this;
+      },
+    };
+  };
+  mockCatalogConnect(t, RestCatalog, async () => ({
+    async namespaceExists() {
+      return true;
+    },
+    async tableExists() {
+      return table !== undefined;
+    },
+    async createTable(_identifier, schema) {
+      return (table = createTable(schema));
+    },
+    async loadTable() {
+      return table;
+    },
+  }));
+  return {
+    recreate: () => (table = createTable(rowSchema)),
+    commit: (rows, checkpoint) =>
+      table.append(rows, {
+        snapshotSummary: {
+          [summaryKey]: JSON.stringify(
+            Object.entries(checkpoint).map(([partition, nextOffset]) => ({
+              topic: 'orders',
+              partition: Number(partition),
+              nextOffset: String(nextOffset),
+            })),
+          ),
+        },
+      }),
+    coordinates: () =>
+      table.rows.map((item) => `${item.cflt_metadata_partition}:${item.cflt_metadata_offset}`).sort(),
+    checkpoint: () =>
+      Object.fromEntries(
+        JSON.parse(table.metadata.snapshots.at(-1).summary[summaryKey]).map((offset) => [
+          offset.partition,
+          offset.nextOffset,
+        ]),
+      ),
+  };
+}
+
+function icebergConfig(kafka = {}) {
+  return {
+    kafka: { brokers: ['localhost:9092'], topic: 'orders', groupId: 'orders-table', ...kafka },
+    sourceSchemas: { value: { type: 'JSON', schema: jsonSchema } },
+    catalog: { url: 'http://catalog.test/v1', token: 'token' },
+    table: { namespace: ['kafka'], format: 'ICEBERG' },
+  };
+}
+
+const log = (count, base = 0) => Array.from({ length: count }, (_, index) => ({ id: base + index }));
+
+test('takes over a partition that another worker advanced after the last refresh', async (t) => {
+  const fileIO = memoryFileIO();
+  const other = writer(fileIO);
+  await other.ensureSchema(rowSchema);
+  await other.append([row(1, 0, 100)], offsets({ 0: 0, 1: 1 }));
+
+  const controller = new AbortController();
+  const logs = new Map([
+    [0, log(1)],
+    [1, log(4, 100)],
+  ]);
+  // One record per poll puts a partition 0 batch ahead of the partition 1 batch.
+  const kafka = installPartitionedKafka(t, {
+    logs,
+    assignment: [0],
+    maxPollRecords: 1,
+    controller,
+    async beforePoll(poll) {
+      if (poll !== 2) return;
+      // The other worker commits two more partition 1 records, then leaves the group.
+      await other.append([row(1, 1, 101), row(1, 2, 102)], offsets({ 1: 3 }));
+      logs.get(0).push({ id: 1 });
+      kafka.reassign([0, 1]);
+    },
+  });
+
+  const materializer = new TableflowMaterializer(config(fileIO));
+  await materializer.run({ signal: controller.signal });
+
+  assert.equal(materializer.status.state, 'stopped');
+  assert.deepEqual(await tableCoordinates(fileIO), ['0:0', '0:1', '1:0', '1:1', '1:2', '1:3']);
+});
+
+test('keeps the starting position of a partition that had no records in the first commit', async (t) => {
+  for (const scenario of [
+    {
+      name: 'group position for an existing table',
+      committed: { 0: 2n, 1: 3n },
+      options: { table: { allowUncheckpointedExistingTable: true } },
+    },
+    { name: 'latest', committed: {}, options: { kafka: { autoOffsetReset: 'latest' } } },
+  ]) {
+    await t.test(scenario.name, async (t) => {
+      const fileIO = memoryFileIO();
+      const committed = new Map(
+        Object.entries(scenario.committed).map(([partition, offset]) => [Number(partition), offset]),
+      );
+      const logs = new Map([
+        [0, log(2)],
+        [1, log(3, 100)],
+      ]);
+
+      const first = new AbortController();
+      installPartitionedKafka(t, {
+        logs,
+        assignment: [0, 1],
+        committed,
+        controller: first,
+        idlePolls: 2,
+        beforePoll: (poll) => {
+          // Only partition 0 receives a record while the first worker runs.
+          if (poll === 2) logs.get(0).push({ id: 2 });
+        },
+      });
+      await new TableflowMaterializer(config(fileIO, scenario.options)).run({ signal: first.signal });
+      assert.deepEqual(await tableCoordinates(fileIO), ['0:2']);
+      t.mock.restoreAll();
+
+      logs.get(1).push({ id: 103 });
+      const second = new AbortController();
+      installPartitionedKafka(t, { logs, assignment: [0, 1], committed, controller: second });
+      await new TableflowMaterializer(config(fileIO, scenario.options)).run({ signal: second.signal });
+      assert.deepEqual(await tableCoordinates(fileIO), ['0:2', '1:3']);
+    });
+  }
+});
+
+test('repeats the first commit from the starting position after a rebalance', async (t) => {
+  const fileIO = memoryFileIO();
+  const { writeIfAbsent } = fileIO;
+  const logs = new Map([
+    [0, log(3)],
+    [1, []],
+  ]);
+  const controller = new AbortController();
+  let failures = 0;
+  const kafka = installPartitionedKafka(t, {
+    logs,
+    assignment: [0, 1],
+    controller,
+    idlePolls: 2,
+    beforePoll: (poll) => {
+      if (poll === 2) logs.get(0).push({ id: 3 });
+    },
+  });
+  // Creating the table succeeds, then the group rebalances before the first data commit.
+  fileIO.writeIfAbsent = async (path, bytes) => {
+    if (path.endsWith('/00000000000000000001.json') && failures++ === 0) {
+      await kafka.reassign([0], { immediately: true });
+      throw Object.assign(new Error('storage unavailable'), { code: 'ECONNRESET' });
+    }
+    return writeIfAbsent(path, bytes);
+  };
+  await new TableflowMaterializer(config(fileIO, { kafka: { autoOffsetReset: 'latest' } })).run({
+    signal: controller.signal,
+  });
+  assert.ok(failures > 1);
+  assert.deepEqual(await tableCoordinates(fileIO), ['0:3']);
+});
+
+test('reloads idle partitions from the beginning after an Iceberg table is recreated', async (t) => {
+  const warehouse = icebergWarehouse(t);
+  const logs = new Map([
+    [0, log(3)],
+    [1, log(2, 100)],
+  ]);
+  const controller = new AbortController();
+  const kafka = installPartitionedKafka(t, {
+    logs,
+    assignment: [0, 1],
+    committed: new Map([
+      [0, 2n],
+      [1, 2n],
+    ]),
+    maxPollRecords: 1,
+    controller,
+    idlePolls: 2,
+    beforePoll(poll) {
+      if (poll !== 3) return;
+      assert.deepEqual(warehouse.coordinates(), ['0:2']);
+      assert.deepEqual(warehouse.checkpoint(), { 0: '3', 1: '2' });
+      warehouse.recreate();
+      logs.get(0).push({ id: 3 });
+    },
+  });
+  await new TableflowMaterializer(icebergConfig({ autoOffsetReset: 'latest' })).run({
+    signal: controller.signal,
+  });
+  assert.ok(kafka.seeks.some(({ partition, offset }) => partition === 1 && offset === 0n));
+  assert.deepEqual(warehouse.coordinates(), ['0:0', '0:1', '0:2', '0:3', '1:0', '1:1']);
+});
+
+test('keeps its starting position when another worker makes the first commit', async (t) => {
+  const warehouse = icebergWarehouse(t);
+  const logs = new Map([[1, log(3, 100)]]);
+  const controller = new AbortController();
+  installPartitionedKafka(t, {
+    logs,
+    assignment: [1],
+    controller,
+    idlePolls: 2,
+    beforePoll(poll) {
+      if (poll !== 2) return;
+      logs.get(1).push({ id: 103 });
+      // Another worker creates the table and commits its own partition first.
+      warehouse.recreate();
+      warehouse.commit([{ cflt_metadata_partition: 0, cflt_metadata_offset: 7n }], { 0: 8 });
+    },
+  });
+  await new TableflowMaterializer(icebergConfig({ autoOffsetReset: 'latest' })).run({
+    signal: controller.signal,
+  });
+  assert.deepEqual(warehouse.coordinates(), ['0:7', '1:3']);
+  assert.deepEqual(warehouse.checkpoint(), { 0: '8', 1: '4' });
+});
+
+test('rereads buffered records when a rebalance interrupts a commit before the table exists', async (t) => {
+  const fileIO = memoryFileIO();
+  const keyed = (key, value) => () => ({
+    key: Buffer.from(key),
+    value: value && Buffer.from(JSON.stringify(value)),
+  });
+  // A tombstone creates no table, so its batch leaves only a Kafka group position behind.
+  const logs = new Map([
+    [0, [keyed('gone', null)]],
+    [1, [keyed('kept', { id: 100 })]],
+  ]);
+  const controller = new AbortController();
+  let commitAttempts = 0;
+  installPartitionedKafka(t, {
+    logs,
+    assignment: [0, 1],
+    controller,
+    idlePolls: 2,
+    beforeCommit() {
+      commitAttempts += 1;
+      if (commitAttempts === 1) {
+        throw new KafkaBrokerError(27, 'Consumer group membership changed');
+      }
+    },
+  });
+  await new TableflowMaterializer(
+    config(fileIO, { table: { writeMode: 'UPSERT', batch: { maxRecords: 1, maxWaitMs: 0 } } }),
+  ).run({ signal: controller.signal });
+  assert.ok(commitAttempts > 1);
+  assert.deepEqual(await tableCoordinates(fileIO), ['1:0']);
+});
+
+test('reports a table commit that a rebalance overtakes', async (t) => {
+  const fileIO = memoryFileIO();
+  const { writeIfAbsent } = fileIO;
+  const controller = new AbortController();
+  const kafka = installPartitionedKafka(t, {
+    logs: new Map([
+      [0, log(2)],
+      [1, log(2, 100)],
+    ]),
+    assignment: [0, 1],
+    controller,
+    idlePolls: 2,
+  });
+  // The group moves partition 1 away while the first data commit is being written.
+  let rebalanced = false;
+  fileIO.writeIfAbsent = async (path, bytes) => {
+    const written = await writeIfAbsent(path, bytes);
+    if (path.endsWith('/00000000000000000001.json') && !rebalanced) {
+      rebalanced = true;
+      await kafka.reassign([0], { immediately: true });
+    }
+    return written;
+  };
+  const committed = [];
+  const metrics = new Map();
+  const materializer = new TableflowMaterializer(config(fileIO), {
+    onEvent: (event) => event.type === 'committed' && committed.push([event.records, event.written]),
+    onMetric: ({ name, value }) => metrics.set(name, (metrics.get(name) ?? 0) + value),
+  });
+  await materializer.run({ signal: controller.signal });
+
+  assert.deepEqual(await tableCoordinates(fileIO), ['0:0', '0:1', '1:0', '1:1']);
+  assert.deepEqual(committed, [[4, 4]]);
+  assert.equal(metrics.get('commits'), 1);
+  assert.equal(metrics.get('records_written'), 4);
+  assert.notEqual(materializer.status.lastCommittedAt, undefined);
+  // Partition 1 belongs to another worker now, so its group offset is not touched.
+  assert.deepEqual(kafka.commits, []);
+});

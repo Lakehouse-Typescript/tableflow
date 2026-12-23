@@ -66,6 +66,9 @@ batches reduce the number of rewrites for both Iceberg and Delta.
 Delta materialization checks the active protocol, table properties, and field
 metadata before each write. UPSERT honors the table's `delta.appendOnly`
 setting, and writes proceed when the table metadata fits the writer profile.
+A table may list features such as `appendOnly`, `invariants`,
+`checkConstraints`, `changeDataFeed`, `generatedColumns`, `columnMapping`, or
+`identityColumns` as long as its properties and columns leave them unused.
 
 Each row includes source topic, partition, offset, timestamp, and leader epoch
 metadata. With the default `PORTABLE` naming scheme, the columns are:
@@ -119,7 +122,12 @@ created before Tableflow recorded the cluster ID.
 
 On each consumer assignment, Tableflow seeks every partition to its active
 table checkpoint before fetching records. The active Iceberg snapshot or Delta
-version remains the source of truth after a rollback or restart. Delta RESTORE
+version remains the source of truth after a rollback or restart. Each commit
+also saves the starting offset of the worker's assigned partitions that have
+no records yet, so an idle partition resumes where it began. This uses
+`kafka-platform` 0.3 or later. If the installed Kafka client does not expose
+partition positions, or a worker stops before its first commit, a partition
+without a saved checkpoint starts at the earliest available offset. Delta RESTORE
 uses the offsets saved with its target version. When a restored version has no
 source checkpoint, Tableflow reports the version so the offsets can be
 recovered before processing continues.
