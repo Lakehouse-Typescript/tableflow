@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (2026-12-23)
 
-- **Breaking TypeScript API change** TableflowMaterializerConfig now pairs Iceberg with `catalog` and Delta with `delta`. Configure Delta with `fileIO` or `allowLocalFileIO: true`.
+- **Breaking TypeScript API change** Pair Iceberg with `catalog` and Delta with `delta` in `TableflowMaterializerConfig`. Configure Delta with `fileIO` or `allowLocalFileIO: true`.
 - Tableflow owns Kafka offset commits after table writes. Leave consumer auto-commit settings unset.
 - Decode Confluent frames locally and use the published Avro and Protobuf codecs.
 - Check registered schema transitions before applying supported table evolution.
@@ -12,6 +12,14 @@
 - Validate Unicode and report Kafka coordinates for invalid records. Skip confirmed missing schema IDs in `SKIP` mode.
 - Collect ready UPSERT polls for up to 25 ms by default. Set `table.batch.maxWaitMs` to `0` for immediate commits.
 - Offer Iceberg merge-on-read UPSERTs through `table.icebergMergeOnRead`.
+- Continue materialization when a rebalance assigns a partition that another worker advanced by seeking to the table checkpoint.
+- Save the starting offset of assigned partitions that are idle at the first commit. When records arrive later, `autoOffsetReset: latest` resumes from that saved position. This uses `kafka-platform` 0.3 or later.
+- Reread buffered records when a rebalance interrupts an offset commit before the table exists.
+- Report a table commit through `committed` events, metrics and `lastCommittedAt` when a rebalance overtakes it.
+- Accept UPSERT writes to Delta tables that list the `appendOnly` feature without setting `delta.appendOnly`, and accept other legacy table features while they are unused.
+- Keep the features implied by a legacy Delta protocol when adding a timestamp column without a time zone upgrades the table, so other writers continue to honor settings such as `delta.appendOnly`.
+- Record row counts for appended Delta files.
+- Add `tableflow --version`, accept `--config=<path>`, and report unrecognized command-line arguments.
 
 ## 0.2.1
 
