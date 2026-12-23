@@ -36,7 +36,9 @@ formats, replace the backend settings with those for the selected format.
 ```
 
 Run it with `npx tableflow --config ./tableflow.json`. When `table.name` is
-omitted, Tableflow uses the Kafka topic name.
+omitted, Tableflow uses the Kafka topic name. Use `npx tableflow --help` to list
+the command-line options and `npx tableflow --version` to show the installed
+version.
 
 ## Kafka
 

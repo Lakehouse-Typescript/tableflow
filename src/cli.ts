@@ -3,6 +3,7 @@ import { realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
 import type { TableflowMaterializerConfig } from './config.js';
 import { TableflowMaterializer } from './materializer.js';
 import type { TableflowMaterializerObserver } from './materializer.js';
@@ -13,6 +14,37 @@ export interface TableflowCliDependencies {
     config: TableflowMaterializerConfig,
     observer?: TableflowMaterializerObserver,
   ) => Pick<TableflowMaterializer, 'run'>;
+}
+
+const usage = 'Usage: tableflow --config <path-to-json>';
+const help = `${usage}
+
+Options:
+  --config <path>  Read the materializer configuration from a JSON file
+  -h, --help       Show this help
+  -v, --version    Show the installed version
+`;
+
+function parseCliArguments(argv: readonly string[]) {
+  try {
+    return parseArgs({
+      args: [...argv],
+      options: {
+        config: { type: 'string' },
+        help: { type: 'boolean', short: 'h' },
+        version: { type: 'boolean', short: 'v' },
+      },
+    }).values;
+  } catch (error) {
+    // Node reports the argument at fault first, sometimes with advice after it.
+    if (error instanceof Error) error.message = `${error.message.split(/\. |\n/u)[0]}\n${usage}`;
+    throw error;
+  }
+}
+
+async function packageVersion(): Promise<string> {
+  const manifest = await readFile(new URL('../package.json', import.meta.url), 'utf8');
+  return (JSON.parse(manifest) as { version: string }).version;
 }
 
 function errorMessage(error: unknown): string {
@@ -31,19 +63,22 @@ function errorMessage(error: unknown): string {
 }
 
 export function configPath(argv: readonly string[]): string {
-  const index = argv.indexOf('--config');
-  if (index < 0 || !argv[index + 1]) {
-    throw new Error('Usage: tableflow --config <path-to-json>');
-  }
-  return resolve(argv[index + 1]!);
+  const { config } = parseCliArguments(argv);
+  if (!config) throw new Error(usage);
+  return resolve(config);
 }
 
 export async function main(
   argv: readonly string[] = process.argv.slice(2),
   dependencies: TableflowCliDependencies = {},
 ): Promise<void> {
-  if (argv.includes('--help') || argv.includes('-h')) {
-    process.stdout.write('Usage: tableflow --config <path-to-json>\n');
+  const options = parseCliArguments(argv);
+  if (options.help) {
+    process.stdout.write(help);
+    return;
+  }
+  if (options.version) {
+    process.stdout.write(`${await packageVersion()}\n`);
     return;
   }
   const path = configPath(argv);

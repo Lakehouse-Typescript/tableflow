@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { text } from 'node:stream/consumers';
 import test from 'node:test';
 import { TableflowMaterializer } from '../dist/materializer.js';
 
@@ -167,4 +169,43 @@ test('runs the installed command through its npm symlink', async () => {
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test('reports the version, help and arguments it does not recognize', async () => {
+  const run = async (args) => {
+    const child = spawn(process.execPath, [resolve('dist/cli.js'), ...args]);
+    const [stdout, stderr, [status]] = await Promise.all([
+      text(child.stdout),
+      text(child.stderr),
+      once(child, 'close'),
+    ]);
+    return { status, stdout, stderr };
+  };
+  const { version } = JSON.parse(await readFile('package.json', 'utf8'));
+  const help = /^Usage: tableflow --config <path-to-json>\n[\s\S]*--version/u;
+
+  await Promise.all([
+    ...['--version', '-v'].map(async (flag) => {
+      assert.deepEqual(await run([flag]), { status: 0, stdout: `${version}\n`, stderr: '' });
+    }),
+    ...['--help', '-h'].map(async (flag) => {
+      const result = await run([flag]);
+      assert.equal(result.status, 0);
+      assert.match(result.stdout, help);
+    }),
+    ...[
+      [['--confg', 'tableflow.json'], /^Unknown option '--confg'\nUsage: /u],
+      [['tableflow.json'], /^Unexpected argument 'tableflow\.json'[^\n]*\nUsage: /u],
+      [['--config', 'tableflow.json', '--dry-run'], /^Unknown option '--dry-run'\nUsage: /u],
+      [['--config'], /--config <value>[^\n]*\nUsage: /u],
+    ].map(async ([args, reason]) => {
+      const result = await run(args);
+      assert.equal(result.status, 1, args.join(' '));
+      assert.equal(result.stdout, '');
+      assert.match(result.stderr, reason);
+    }),
+  ]);
+
+  const { configPath } = await import('../dist/cli.js');
+  assert.equal(configPath(['--config=relative.json']), resolve('relative.json'));
 });
