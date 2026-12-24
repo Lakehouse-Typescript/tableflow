@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  resolveJsonSchemaReferences,
   jsonSchemaFieldDefinitions,
   jsonSchemaForEvolution,
   normalizeJsonRecord,
@@ -411,4 +412,28 @@ test('converts nullable unions, nested records, arrays, maps, and root validatio
       }),
     { code: 'SCHEMA_UNSUPPORTED' },
   );
+});
+
+test('maps optional Connect records and indexed fields while preserving their types', () => {
+  const schema = resolveJsonSchemaReferences({
+    oneOf: [
+      { type: 'null' },
+      {
+        type: 'object',
+        required: ['name', 'id'],
+        properties: {
+          name: { type: 'string', 'connect.index': 1 },
+          id: { oneOf: [{ type: 'integer', 'connect.type': 'int32' }, { type: 'null' }], 'connect.index': 0 },
+        },
+      },
+    ],
+  });
+  assert.deepEqual(
+    jsonSchemaFieldDefinitions(schema).map((field) => [field.name, field.type, field.required]),
+    [
+      ['id', 'int', false],
+      ['name', 'string', true],
+    ],
+  );
+  assert.deepEqual(normalizeJsonRecord({ id: null, name: 'order' }, schema), { id: null, name: 'order' });
 });

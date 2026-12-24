@@ -839,6 +839,34 @@ export function resolveJsonSchemaReferences(
     }
     if (typeof input === 'boolean') return input;
     const source = object(input, 'JSON Schema type');
+    // Connect wraps optional records and fields in oneOf. Validation still uses the original schema.
+    const branches = source['oneOf'];
+    if (
+      Array.isArray(branches) &&
+      branches.length === 2 &&
+      Object.keys(source).every((key) => key === 'oneOf' || key === 'connect.index')
+    ) {
+      const nullIndex = branches.findIndex(
+        (branch) =>
+          branch !== null &&
+          typeof branch === 'object' &&
+          branch.type === 'null' &&
+          Object.keys(branch).length === 1,
+      );
+      if (nullIndex !== -1) {
+        const data = object(
+          expand(branches[1 - nullIndex], document, resolving, depth + 1),
+          'JSON data branch',
+        );
+        if (typeof data['type'] === 'string' && data['type'] !== 'null') {
+          return {
+            ...data,
+            nullable: true,
+            ...(source['connect.index'] !== undefined && { 'connect.index': source['connect.index'] }),
+          };
+        }
+      }
+    }
     const reference = source['$ref'];
     let result: Record<string, unknown> = source;
     if (reference !== undefined) {

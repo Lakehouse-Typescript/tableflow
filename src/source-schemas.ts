@@ -12,7 +12,12 @@ import type {
 import { avroFieldsForRecord, normalizeAvroRecord } from './avro-schema.js';
 import { decodeConfluentJson, parseLosslessJson } from './confluent-json.js';
 import type { JsonSchemaReference, JsonSchemaValidator } from './json-schema.js';
-import { confluentSchemaId, decodeConfluentAvro, hasConfluentSchemaId } from './confluent-avro.js';
+import {
+  avroRootForMapping,
+  confluentSchemaId,
+  decodeConfluentAvro,
+  hasConfluentSchemaId,
+} from './confluent-avro.js';
 import { TableflowError } from './errors.js';
 import { inferJsonSchema } from './json-inference.js';
 import { BoundedMap } from './bounded-map.js';
@@ -751,7 +756,7 @@ export class SourceSchemas {
       parsed =
         schemaType === 'JSON'
           ? parseLosslessJson(schemaText, { preserveNumberLexemes: true })
-          : (JSON.parse(schemaText) as unknown);
+          : avroRootForMapping(JSON.parse(schemaText));
     } catch (cause) {
       throw new TableflowError('SCHEMA_REGISTRY_INVALID', 'Schema Registry returned invalid schema text', {
         cause,

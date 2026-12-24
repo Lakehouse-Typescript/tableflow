@@ -13,12 +13,21 @@ export interface DecodedConfluentAvro {
   value: unknown;
 }
 
+// Keep the original schema text for decoding the union branch index.
+export function avroRootForMapping(root: unknown): unknown {
+  if (!Array.isArray(root) || root.length !== 2 || !root.includes('null')) return root;
+  const branch: unknown = root.find((item) => item !== 'null');
+  return typeof branch === 'object' && branch !== null && 'type' in branch && branch.type === 'record'
+    ? branch
+    : root;
+}
+
 function parsedSchema(text: string): Record<string, unknown> {
   const cached = schemas.get(text);
   if (cached) return cached;
   let schema: unknown;
   try {
-    schema = JSON.parse(text) as unknown;
+    schema = avroRootForMapping(JSON.parse(text));
   } catch (cause) {
     throw new TableflowError('SCHEMA_REGISTRY_INVALID', 'Registry returned invalid Avro schema JSON', {
       cause,

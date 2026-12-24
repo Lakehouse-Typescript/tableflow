@@ -613,6 +613,8 @@ export class TableflowMaterializer {
       this.#consumer = consumer;
       await consumer.subscribe([this.#config.kafka.topic]);
       this.#state = 'running';
+      this.#lastError = undefined;
+      this.#lastErrorCause = undefined;
       this.#emitEvent({ type: 'started', topic: this.#config.kafka.topic, table: this.status.table });
       const batchConfig =
         this.#config.table.batch ??
@@ -656,6 +658,8 @@ export class TableflowMaterializer {
             : signal;
           try {
             polled = await consumer.poll(pollSignal ? { signal: pollSignal } : {});
+            this.#lastError = undefined;
+            this.#lastErrorCause = undefined;
           } catch (cause) {
             if (pollTimeout && !signal?.aborted && isAbortFailure(cause, pollTimeout.signal)) {
               pollWaitElapsed = true;
@@ -740,6 +744,8 @@ export class TableflowMaterializer {
                 await discardBuffered();
               }
             }
+            this.#lastError = undefined;
+            this.#lastErrorCause = undefined;
             this.#lastCommittedAt = new Date().toISOString();
             clearProgressWatch(true);
             const written = Number(this.#recordsWritten - recordsWrittenBefore);
@@ -1665,6 +1671,8 @@ export class TableflowMaterializer {
 
   async #waitForRetry(cause: unknown, attempt: number, signal?: AbortSignal): Promise<void> {
     const delayMs = retryDelayMs(attempt);
+    this.#lastError = cause instanceof Error ? cause.message : String(cause);
+    this.#lastErrorCause = cause instanceof Error && cause.cause !== undefined ? cause.cause : cause;
     this.#emitEvent({
       type: 'retry',
       topic: this.#config.kafka.topic,

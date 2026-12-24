@@ -2219,6 +2219,28 @@ test('ignores a scalar Avro key schema while materializing the value record', as
   assert.equal(materializer.status.recordsWritten, 1n);
 });
 
+test('materializes a nullable Avro record with its wire branch index', async (t) => {
+  const controller = new AbortController();
+  const kafka = installKafka(t, {
+    controller,
+    batches: [[record({ value: Buffer.from([0, 0, 0, 0, 2, 2, 84]) })]],
+  });
+  const schema = JSON.stringify([
+    'null',
+    { type: 'record', name: 'Order', fields: [{ name: 'id', type: 'long' }] },
+  ]);
+  installRegistry(t, {
+    schemas: new Map([[2, { schema, schemaType: 'AVRO', id: 2 }]]),
+    versions: new Map([[2, [{ subject: 'orders-value', version: 1 }]]]),
+  });
+  const materializer = new TableflowMaterializer(
+    baseConfig(memoryFileIO().io, { wireFormat: { value: 'AUTO' } }),
+  );
+  await materializer.run({ signal: controller.signal });
+  assert.equal(kafka.commits.length, 1);
+  assert.equal(materializer.status.recordsWritten, 1n);
+});
+
 test('rejects a scalar Avro value schema', async (t) => {
   const kafka = installKafka(t, {
     batches: [[record({ value: Buffer.from([0, 0, 0, 0, 2, 0]) })]],
@@ -4050,4 +4072,26 @@ test('validates Iceberg snapshot selection and offset recovery decisions', async
     "Could not save Kafka topic 'orders' and cluster 'tableflow-test-cluster' as the Iceberg table source",
   );
   assert.equal(markerResult.error.cause, updateFailure);
+});
+
+test('exposes transient startup failures in status until recovery', async (t) => {
+  const controller = new AbortController();
+  const failure = Object.assign(new Error('broker unavailable'), { code: 'ECONNRESET' });
+  let calls = 0;
+  installKafka(t, {
+    controller,
+    batches: [[record()]],
+    describeError: () => (++calls === 1 ? failure : undefined),
+  });
+  installRegistry(t);
+  let retryStatus;
+  const materializer = new TableflowMaterializer(baseConfig(memoryFileIO().io), {
+    onEvent: (event) => {
+      if (event.type === 'retry') retryStatus = materializer.status;
+    },
+  });
+  await materializer.run({ signal: controller.signal });
+  assert.match(retryStatus.lastError, /identify the Kafka cluster/);
+  assert.strictEqual(retryStatus.lastErrorCause, failure);
+  assert.equal(materializer.status.lastError, undefined);
 });
