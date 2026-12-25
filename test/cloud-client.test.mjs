@@ -522,3 +522,19 @@ test('preserves fetch failures when the caller did not cancel the request', asyn
   });
   await assert.rejects(client.listRegions(), (error) => error === failure);
 });
+
+test('all cloud listings validate page size before sending', async () => {
+  const { client, requests } = createClient(() => jsonResponse({ data: [], metadata: {} }));
+  for (const method of ['listRegions', 'listTopics', 'listCatalogIntegrations']) {
+    for (const pageSize of [0, 1.5, 101, NaN, Infinity]) {
+      await assert.rejects(client[method]({ environment: 'e', kafkaCluster: 'c', pageSize }), RangeError);
+    }
+  }
+  assert.equal(requests.length, 0);
+  for (const method of ['listRegions', 'listTopics', 'listCatalogIntegrations']) {
+    for (const pageSize of [1, 100]) {
+      await client[method]({ environment: 'e', kafkaCluster: 'c', pageSize });
+    }
+  }
+  assert.equal(requests.length, 6);
+});

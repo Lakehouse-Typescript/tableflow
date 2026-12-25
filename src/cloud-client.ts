@@ -65,6 +65,7 @@ export interface TableflowRegion {
 
 export interface TableflowRegionListParams {
   cloud?: TableflowRegion['cloud'];
+  /** Requested items per page, an integer from 1 through 100. */
   pageSize?: number;
   pageToken?: string;
 }
@@ -155,6 +156,7 @@ export interface TableflowTopicListParams {
   environment: string;
   kafkaCluster: string;
   tableFormats?: TableflowTableFormat[];
+  /** Requested items per page, an integer from 1 through 100. */
   pageSize?: number;
   pageToken?: string;
 }
@@ -228,6 +230,7 @@ export interface TableflowCatalogIntegrationScope {
 export interface TableflowCatalogIntegrationListParams {
   environment: string;
   kafkaCluster: string;
+  /** Requested items per page, an integer from 1 through 100. */
   pageSize?: number;
   pageToken?: string;
 }
