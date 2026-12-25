@@ -1,7 +1,7 @@
 {
   "name": "tableflow",
   "version": "0.3.0",
-  "description": "Materialize Kafka topics into Iceberg or Delta tables and manage Confluent Tableflow from TypeScript.",
+  "description": "Turn Kafka topics into Iceberg or Delta Lake tables and manage Confluent Tableflow from TypeScript.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Lakehouse-Typescript/tableflow.git"
@@ -19,7 +19,9 @@
     "schema-registry",
     "avro",
     "protobuf",
-    "typescript"
+    "typescript",
+    "kafka",
+    "apache-iceberg"
   ],
   "license": "Apache-2.0",
   "type": "module",
@@ -41,6 +43,7 @@
   },
   "files": [
     "dist/",
+    "!dist/**/*.map",
     "docs/",
     "examples/",
     "README.md",
@@ -57,7 +60,7 @@
     "typecheck": "tsc -p tsconfig.test.json",
     "format": "prettier --write src test scripts examples eslint.config.mjs",
     "format:check": "prettier --check src test scripts examples eslint.config.mjs",
-    "prepack": "npm run build",
+    "prepack": "npm run build -- --sourceMap false --declarationMap false --inlineSources false",
     "test": "npm run build && npm run typecheck && node --test \"test/**/*.test.mjs\"",
     "test:integration:kafka": "npm run build && node --test test/kafka-materialization.integration.mjs",
     "test:integration:recovery": "npm run build && node --test test/iceberg-recovery.integration.mjs",

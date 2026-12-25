@@ -2,6 +2,8 @@
 
 [![CI](https://github.com/Lakehouse-Typescript/tableflow/actions/workflows/ci.yml/badge.svg)](https://github.com/Lakehouse-Typescript/tableflow/actions/workflows/ci.yml)
 
+Node.js 22.15.0+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
+
 Tableflow reads records from Kafka and writes them to Iceberg or Delta tables.
 It supports inline JSON schemas and Confluent Schema Registry for Avro, JSON
 Schema, and Protobuf data. The package also includes a client for the Confluent
@@ -194,3 +196,6 @@ npm install --prefix "$catalog_dir" --no-save 'iceberg-catalog@>=0.6.1'
 ICEBERG_CATALOG_CLI="$catalog_dir/node_modules/iceberg-catalog/dist/cli.js" \
   npm run test:integration:kafka
 ```
+
+[lh-pkg]: https://www.npmjs.com/package/tableflow
+[lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs
