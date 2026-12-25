@@ -9,7 +9,7 @@ It supports inline JSON schemas and Confluent Schema Registry for Avro, JSON
 Schema, and Protobuf data. The package also includes a client for the Confluent
 Tableflow Cloud API.
 
-[Quick start](#install-and-start) · [Guides](#guides) · [Development](#development) · [License](LICENSE)
+[Quick start](#install-and-start) · [Features](https://github.com/Lakehouse-Typescript/tableflow/blob/main/FEATURES.md) · [Guides](#guides) · [Development](#development) · [License](LICENSE)
 
 
 ## Contents
@@ -150,7 +150,6 @@ all methods, request cancellation, and error details.
 
 ## Guides
 
-- [Changelog](CHANGELOG.md)
 - [Configuration](docs/configuration.md): Kafka, Schema Registry, Iceberg, and
   Delta options and defaults.
 - [Materialization](docs/materialization.md): schema mapping, APPEND and UPSERT
