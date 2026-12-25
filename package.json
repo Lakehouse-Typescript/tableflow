@@ -36,6 +36,10 @@
       "types": "./dist/error-catalog.d.ts",
       "default": "./dist/error-catalog.js"
     },
+    "./cloud": {
+      "types": "./dist/cloud-api.d.ts",
+      "default": "./dist/cloud-api.js"
+    },
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"

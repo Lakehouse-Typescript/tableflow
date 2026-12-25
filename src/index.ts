@@ -10,5 +10,4 @@ export type {
 export type { TableflowMaterializerConfig, TableflowJsonSchemaSource } from './config.js';
 export { inferJsonSchema } from './json-inference.js';
 export type { DeltaFileIO } from './delta-table.js';
-export { TableflowApiError, TableflowCloudClient } from './cloud-client.js';
-export type * from './cloud-client.js';
+export * from './cloud-api.js';

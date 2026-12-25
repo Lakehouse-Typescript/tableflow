@@ -159,6 +159,12 @@ all methods, request cancellation, and error details.
   management.
 - [Releasing](docs/releasing.md): package publication and release setup.
 
+## Administer cloud resources
+
+Use `import { TableflowCloudClient, TableflowApiError } from 'tableflow/cloud'`
+for cloud operations and their request and response types. Use `TableflowMaterializer`
+from `tableflow` for local materialization and progress reporting.
+
 ## Development
 
 Run the standard checks with `npm test`, `npm run lint`, and
