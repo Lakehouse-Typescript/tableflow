@@ -1,6 +1,6 @@
 {
   "name": "tableflow",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Turn Kafka topics into Iceberg or Delta Lake tables and manage Confluent Tableflow from TypeScript.",
   "repository": {
     "type": "git",
