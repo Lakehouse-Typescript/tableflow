@@ -361,3 +361,42 @@ test('normalizes Avro records, signed decimals, time units, arrays and maps', ()
   assert.equal(result.maybe, null);
   assert.throws(() => normalizeAvroRecord('not a record', schema), { code: 'KAFKA_RECORD_INVALID' });
 });
+
+test('requires an explicit, separate Kafka topic for dead letters', () => {
+  const table = {
+    namespace: ['kafka'],
+    recordFailureStrategy: 'DEAD_LETTER',
+    deadLetterTopic: 'orders.rejected',
+  };
+  const valid = config({ table });
+  assert.equal(validateConfig(valid), valid);
+  for (const deadLetterTopic of [
+    undefined,
+    null,
+    4,
+    '',
+    '.',
+    '..',
+    'orders',
+    'bad topic',
+    'a/b',
+    'a'.repeat(250),
+  ]) {
+    assert.throws(() => validateConfig(config({ table: { ...table, deadLetterTopic } })), {
+      code: 'INVALID_CONFIG',
+      message: /deadLetterTopic/u,
+    });
+  }
+  for (const recordFailureStrategy of [undefined, 'SKIP', 'FAIL']) {
+    assert.throws(() => validateConfig(config({ table: { ...table, recordFailureStrategy } })), {
+      code: 'INVALID_CONFIG',
+      message: /deadLetterTopic/u,
+    });
+  }
+  for (const extra of [{ transactionalId: 'tx' }, { enable2Pc: true }]) {
+    assert.throws(() => validateConfig(config({ table, kafka: { ...valid.kafka, ...extra } })), {
+      code: 'INVALID_CONFIG',
+      message: /non-transactional/u,
+    });
+  }
+});

@@ -22,6 +22,7 @@ import type { DeltaFileIO } from './delta-table.js';
 import type { LatestSchemaResponse } from './schema-registry-client.js';
 import { validateConfig } from './config.js';
 import type { TableflowMaterializerConfig } from './config.js';
+import { publishDeadLetters, type RejectedRecord } from './dead-letter.js';
 import { TableflowError } from './errors.js';
 import { isKafkaRebalanceError, isRetryableMaterializationError } from './retry-policy.js';
 import { icebergSchemaForSources } from './schema-mapping.js';
@@ -349,6 +350,14 @@ function offsetCommits(
   return [...latest.values()];
 }
 
+interface SkippedRecord<Offset> {
+  readonly topic: string;
+  readonly partition: number;
+  readonly offset: Offset;
+  readonly error: string;
+  readonly deadLetterTopic?: string;
+}
+
 export interface TableflowMaterializerStatus {
   readonly state: 'starting' | 'running' | 'stopped' | 'failed';
   readonly topic: string;
@@ -356,14 +365,7 @@ export interface TableflowMaterializerStatus {
   readonly recordsRead: bigint;
   readonly recordsWritten: bigint;
   readonly recordsSkipped: bigint;
-  readonly lastSkippedRecord:
-    | {
-        readonly topic: string;
-        readonly partition: number;
-        readonly offset: bigint;
-        readonly error: string;
-      }
-    | undefined;
+  readonly lastSkippedRecord: SkippedRecord<bigint> | undefined;
   readonly tombstonesSkipped: bigint;
   readonly tombstonesDeleted: bigint;
   readonly lastCommittedAt: string | undefined;
@@ -380,14 +382,7 @@ export interface TableflowMaterializerStatusJson {
   readonly recordsRead: string;
   readonly recordsWritten: string;
   readonly recordsSkipped: string;
-  readonly lastSkippedRecord:
-    | {
-        readonly topic: string;
-        readonly partition: number;
-        readonly offset: string;
-        readonly error: string;
-      }
-    | undefined;
+  readonly lastSkippedRecord: SkippedRecord<string> | undefined;
   readonly tombstonesSkipped: string;
   readonly tombstonesDeleted: string;
   readonly lastCommittedAt: string | undefined;
@@ -428,7 +423,7 @@ export type TableflowMaterializerEvent =
   | { type: 'committed'; topic: string; records: number; written: number; at: string }
   | { type: 'stalled'; topic: string; since: string }
   | { type: 'resumed'; topic: string; since: string; at: string }
-  | { type: 'skipped'; topic: string; partition: number; offset: bigint; error: string }
+  | ({ type: 'skipped' } & SkippedRecord<bigint>)
   | { type: 'checkpoint_failed'; topic: string; error: unknown }
   | { type: 'failed'; topic: string; error: unknown };
 
@@ -462,6 +457,8 @@ function retryDelayMs(attempt: number): number {
 
 export class TableflowMaterializer {
   readonly #config: TableflowMaterializerConfig;
+  readonly #recordFailureStrategy: 'FAIL' | 'SKIP' | 'DEAD_LETTER';
+  readonly #deadLetterTopic: string | undefined;
   readonly #kafka: KafkaClient;
   #consumer: KafkaConsumer | undefined;
   readonly #schemas: SourceSchemas;
@@ -496,6 +493,8 @@ export class TableflowMaterializer {
 
   constructor(config: TableflowMaterializerConfig, observer: TableflowMaterializerObserver = {}) {
     this.#config = validateConfig(config);
+    this.#recordFailureStrategy = config.table.recordFailureStrategy ?? 'FAIL';
+    this.#deadLetterTopic = config.table.deadLetterTopic;
     this.#observer = observer;
     this.#kafka = new KafkaClient(config.kafka);
     this.#schemas = new SourceSchemas(
@@ -1306,11 +1305,11 @@ export class TableflowMaterializer {
 
     const appendRows: Record<string, unknown>[] = [];
     const latestUpsertEvents = new Map<string, MaterializedEvent>();
-    const skippedRecords: { record: KafkaConsumerRecord; error: string }[] = [];
+    const skippedRecords: RejectedRecord[] = [];
     let skippedTombstones = 0n;
     const handleInvalidRecord = (record: KafkaConsumerRecord, cause: unknown): boolean => {
       if (!(cause instanceof TableflowError) || cause.code !== 'KAFKA_RECORD_INVALID') return false;
-      if (this.#config.table.recordFailureStrategy !== 'SKIP') {
+      if (this.#recordFailureStrategy === 'FAIL') {
         throw new TableflowError(
           cause.code,
           `Kafka record at topic '${record.topic}' partition ${record.partition} offset ${record.offset}: ${cause.message}`,
@@ -1460,6 +1459,33 @@ export class TableflowMaterializer {
     if (assignmentRevision !== this.#assignmentRevision) return false;
     if (checkpointAdvancedIntoBatch(batchStartOffsets, this.#sourceOffsets, pending)) {
       return false;
+    }
+
+    // Gate every write, including empty checkpoints and the first group-only
+    // commit. A later table retry can redeliver with the same Kafka key.
+    if (this.#deadLetterTopic && skippedRecords.length > 0) {
+      signal?.throwIfAborted();
+      try {
+        await raceWithSignal(
+          publishDeadLetters(
+            this.#kafka,
+            this.#deadLetterTopic,
+            this.#sourceClusterId!,
+            this.#config.kafka.groupId,
+            skippedRecords,
+            signal,
+          ),
+          signal,
+        );
+      } catch (cause) {
+        throw new TableflowError(
+          'MATERIALIZATION_FAILED',
+          `Could not publish to dead-letter topic '${this.#deadLetterTopic}'`,
+          { cause },
+        );
+      }
+      signal?.throwIfAborted();
+      if (assignmentRevision !== this.#assignmentRevision) return false;
     }
 
     const hasTable = this.#delta ? this.#tableSchema !== undefined : this.#table !== undefined;
@@ -1623,7 +1649,7 @@ export class TableflowMaterializer {
     this.#sourceOffsets = new Map(checkpoint);
   }
 
-  #recordSkippedRecords(skipped: readonly { record: KafkaConsumerRecord; error: string }[]): void {
+  #recordSkippedRecords(skipped: readonly RejectedRecord[]): void {
     for (const { record, error } of skipped) {
       this.#recordsSkipped += 1n;
       this.#lastSkippedRecord = {
@@ -1631,14 +1657,9 @@ export class TableflowMaterializer {
         partition: record.partition,
         offset: record.offset,
         error,
+        ...(this.#deadLetterTopic && { deadLetterTopic: this.#deadLetterTopic }),
       };
-      this.#emitEvent({
-        type: 'skipped',
-        topic: record.topic,
-        partition: record.partition,
-        offset: record.offset,
-        error,
-      });
+      this.#emitEvent({ type: 'skipped', ...this.#lastSkippedRecord });
     }
     if (skipped.length > 0) this.#emitMetric('records_skipped', skipped.length);
   }

@@ -54,3 +54,19 @@ export const observer = {
     console.log(metric.name, metric.value);
   },
 } satisfies TableflowMaterializerObserver;
+
+export type DeadLetterNeedsTopic = Assert<
+  AcceptsConfig<IcebergConfig & { table: { recordFailureStrategy: 'DEAD_LETTER' } }> extends false
+    ? true
+    : false
+>;
+export type RejectsSilentDeadLetterTopic = Assert<
+  AcceptsConfig<
+    DeltaConfig & { table: { recordFailureStrategy: 'SKIP'; deadLetterTopic: string } }
+  > extends false
+    ? true
+    : false
+>;
+export type DeadLetterWithTopicIsValid = Assert<
+  AcceptsConfig<DeltaConfig & { table: { recordFailureStrategy: 'DEAD_LETTER'; deadLetterTopic: string } }>
+>;

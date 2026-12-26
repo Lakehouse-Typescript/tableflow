@@ -70,6 +70,11 @@ For raw JSON, set `sourceSchemas.value` to an inline JSON Schema and omit
 `schemaRegistry`. The [schema guide](docs/configuration.md#json-schemas-and-schema-registry)
 also covers sample inference and mixed registry and inline sources.
 
+To keep valid records moving while you investigate malformed ones, configure a
+[Kafka dead-letter topic](docs/configuration.md#dead-letter-topic). Tableflow
+waits for Kafka to acknowledge the rejected records before advancing the batch
+checkpoint. The default behavior is still to stop on the first invalid record.
+
 ## Use the TypeScript API
 
 The API gives your application control over configuration, shutdown, and

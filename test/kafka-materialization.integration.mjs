@@ -38,16 +38,17 @@ async function waitForService(url, child) {
   const capture = (chunk) => (output = (output + chunk).slice(-32_768));
   child.stdout.on('data', capture);
   child.stderr.on('data', capture);
-  for (let attempt = 0; attempt < 200; attempt += 1) {
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
     if (child.exitCode !== null || child.signalCode !== null) throw new Error(`Service exited: ${output}`);
     try {
       if ((await fetch(url, { signal: AbortSignal.timeout(500) })).ok) return;
     } catch {
       // The registry is still starting.
     }
-    await delay(50);
+    await delay(100);
   }
-  throw new Error(`Service did not start: ${output}`);
+  throw new Error(`Service did not start at ${url}: ${output}`);
 }
 
 async function stopService(child) {
@@ -151,9 +152,16 @@ for (const format of ['DELTA', ...(process.env.ICEBERG_CATALOG_CLI ? ['ICEBERG']
       const bootstrap = `${address.host}:${address.port}`;
       client = new KafkaClient({ brokers: [bootstrap] });
       const created = await client.createTopics({
-        topics: [{ name: 'orders', numPartitions: 1, replicationFactor: 1 }],
+        topics: ['orders', 'orders.rejected'].map((name) => ({
+          name,
+          numPartitions: 1,
+          replicationFactor: 1,
+        })),
       });
-      assert.equal(created.topics[0].errorCode, 0);
+      assert.deepEqual(
+        created.topics.map((topic) => topic.errorCode),
+        [0, 0],
+      );
 
       const registryPort = await availablePort();
       const registryUrl = `http://127.0.0.1:${registryPort}`;
@@ -213,7 +221,13 @@ for (const format of ['DELTA', ...(process.env.ICEBERG_CATALOG_CLI ? ['ICEBERG']
         ...(format === 'DELTA'
           ? { delta: { location, allowLocalFileIO: true } }
           : { catalog: { url: catalogUrl, token, allowLocalFileIO: true } }),
-        table: { namespace: ['kafka'], format, writeMode: 'UPSERT' },
+        table: {
+          namespace: ['kafka'],
+          format,
+          writeMode: 'UPSERT',
+          recordFailureStrategy: 'DEAD_LETTER',
+          deadLetterTopic: 'orders.rejected',
+        },
       };
       const materialize = async (expected) => {
         const controller = new AbortController();
@@ -240,8 +254,12 @@ for (const format of ['DELTA', ...(process.env.ICEBERG_CATALOG_CLI ? ['ICEBERG']
       await send([
         { key: Buffer.from('a'), value: frame(first, { id: 1 }) },
         { key: Buffer.from('b'), value: frame(first, { id: 2 }) },
+        { key: Buffer.from('a'), value: Buffer.from([0xff, 0x00]) },
       ]);
-      assert.equal((await materialize(2)).recordsWritten, 2n);
+      const initial = await materialize(3);
+      assert.equal(initial.recordsWritten, 2n);
+      assert.equal(initial.recordsSkipped, 1n);
+      assert.equal(initial.lastSkippedRecord.deadLetterTopic, 'orders.rejected');
 
       const second = await register({ id: { type: 'integer' }, note: { type: 'string' } });
       await send([
@@ -251,6 +269,29 @@ for (const format of ['DELTA', ...(process.env.ICEBERG_CATALOG_CLI ? ['ICEBERG']
       const resumed = await materialize(2);
       assert.equal(resumed.recordsWritten, 1n);
       assert.equal(resumed.tombstonesDeleted, 1n);
+      assert.equal(resumed.recordsSkipped, 0n);
+      const reader = client.consumer({ groupId: 'read-rejections', autoOffsetReset: 'earliest' });
+      try {
+        await reader.subscribe(['orders.rejected']);
+        const signal = AbortSignal.timeout(10_000);
+        let received = [];
+        while (!received.length) received = await reader.poll({ signal });
+        assert.equal(received.length, 1);
+        const envelope = JSON.parse(Buffer.from(received[0].value).toString());
+        assert.equal(envelope.topic, 'orders');
+        assert.equal(envelope.offset, '2');
+        assert.equal(envelope.error.code, 'KAFKA_RECORD_INVALID');
+        assert.deepEqual(Buffer.from(envelope.valueBase64, 'base64'), Buffer.from([0xff, 0x00]));
+        assert.deepEqual(JSON.parse(Buffer.from(received[0].key).toString()), [
+          envelope.clusterId,
+          config.kafka.groupId,
+          'orders',
+          0,
+          '2',
+        ]);
+      } finally {
+        await reader.close();
+      }
       const rows = [];
       if (format === 'DELTA') {
         const snapshot = await new DeltaTableWriter({
@@ -259,7 +300,7 @@ for (const format of ['DELTA', ...(process.env.ICEBERG_CATALOG_CLI ? ['ICEBERG']
           appId: 'tableflow:orders:tableflow-integration',
           sourceTopic: 'orders',
         }).load();
-        assert.equal(snapshot.sourceOffsets.get('orders\u00000').nextOffset, 4n);
+        assert.equal(snapshot.sourceOffsets.get('orders\u00000').nextOffset, 5n);
         for (const file of snapshot.activeFiles) {
           rows.push(...(await decodeParquet(await readFile(join(location, file.path)), snapshot.schema)));
         }
@@ -267,7 +308,7 @@ for (const format of ['DELTA', ...(process.env.ICEBERG_CATALOG_CLI ? ['ICEBERG']
         const connected = await RestCatalog.connect(catalogUrl, { token, allowLocalFileIO: true });
         const table = await connected.loadTable({ namespace: ['kafka'], name: 'orders' });
         assert.ok(table.schema.fields.some((field) => field.name === 'note'));
-        assert.match(table.currentSnapshot().summary['tableflow.kafka.offsets'], /"nextOffset":"4"/u);
+        assert.match(table.currentSnapshot().summary['tableflow.kafka.offsets'], /"nextOffset":"5"/u);
         for await (const row of table.scan()) rows.push(row);
       }
       assert.equal(rows.length, 1);

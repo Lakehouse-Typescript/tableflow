@@ -175,7 +175,7 @@ option off to require checkpoint recovery on future starts.
 `TableflowMaterializer.status` reports `starting`, `running`, `stopped`, or
 `failed`, plus record counts, tombstone counts, the output table, the latest
 commit time, skipped record details when `table.recordFailureStrategy` is
-`SKIP`, and an error message and cause when a run fails. Transient failures
+`SKIP` or [`DEAD_LETTER`](configuration.md#dead-letter-topic), and an error message and cause when a run fails. Transient failures
 retry with capped backoff until the worker is stopped. Pass an observer as the
 second constructor argument to receive events and counters:
 

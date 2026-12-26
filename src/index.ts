@@ -8,6 +8,7 @@ export type {
   TableflowMaterializerStatusJson,
 } from './materializer.js';
 export type { TableflowMaterializerConfig, TableflowJsonSchemaSource } from './config.js';
+export type { TableflowDeadLetter } from './dead-letter.js';
 export { inferJsonSchema } from './json-inference.js';
 export type { DeltaFileIO } from './delta-table.js';
 export * from './cloud-api.js';

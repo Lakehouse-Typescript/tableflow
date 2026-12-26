@@ -65,12 +65,11 @@ type TableflowDeltaConfig = { location: string } & (
   { fileIO: DeltaFileIO; allowLocalFileIO?: boolean } | { fileIO?: never; allowLocalFileIO: true }
 );
 
-interface TableflowTableConfig {
+type TableflowTableConfig = {
   namespace: readonly string[];
   name?: string;
   writeMode?: 'APPEND' | 'UPSERT';
   icebergMergeOnRead?: boolean;
-  recordFailureStrategy?: 'FAIL' | 'SKIP';
   metadataColumnNamingScheme?: 'PORTABLE' | 'DEFAULT';
   allowUncheckpointedExistingTable?: boolean;
   batch?: {
@@ -78,7 +77,10 @@ interface TableflowTableConfig {
     maxBytes?: number;
     maxWaitMs?: number;
   };
-}
+} & (
+  | { recordFailureStrategy?: 'FAIL' | 'SKIP'; deadLetterTopic?: never }
+  | { recordFailureStrategy: 'DEAD_LETTER'; deadLetterTopic: string }
+);
 
 export type TableflowMaterializerConfig = TableflowMaterializerBaseConfig &
   (
@@ -181,6 +183,7 @@ export function validateConfig(input: TableflowMaterializerConfig): TableflowMat
       'writeMode',
       'icebergMergeOnRead',
       'recordFailureStrategy',
+      'deadLetterTopic',
       'metadataColumnNamingScheme',
       'allowUncheckpointedExistingTable',
       'batch',
@@ -380,9 +383,30 @@ export function validateConfig(input: TableflowMaterializerConfig): TableflowMat
   if (
     input.table.recordFailureStrategy !== undefined &&
     input.table.recordFailureStrategy !== 'FAIL' &&
-    input.table.recordFailureStrategy !== 'SKIP'
+    input.table.recordFailureStrategy !== 'SKIP' &&
+    input.table.recordFailureStrategy !== 'DEAD_LETTER'
   ) {
-    throw new TableflowError('INVALID_CONFIG', 'Record failure strategy must be FAIL or SKIP');
+    throw new TableflowError('INVALID_CONFIG', 'Record failure strategy must be FAIL, SKIP or DEAD_LETTER');
+  }
+  if (input.table.recordFailureStrategy === 'DEAD_LETTER') {
+    const topic = input.table.deadLetterTopic;
+    if (
+      !isNonEmptyString(topic) ||
+      topic.length > 249 ||
+      /[^a-zA-Z0-9._-]/u.test(topic) ||
+      topic === '.' ||
+      topic === '..'
+    ) {
+      throw new TableflowError('INVALID_CONFIG', 'DEAD_LETTER requires a valid Kafka table.deadLetterTopic');
+    }
+    if (topic === input.kafka.topic) {
+      throw new TableflowError('INVALID_CONFIG', 'table.deadLetterTopic must differ from the source topic');
+    }
+    if (input.kafka.transactionalId !== undefined || input.kafka.enable2Pc) {
+      throw new TableflowError('INVALID_CONFIG', 'DEAD_LETTER requires a non-transactional Kafka producer');
+    }
+  } else if (input.table.deadLetterTopic !== undefined) {
+    throw new TableflowError('INVALID_CONFIG', 'table.deadLetterTopic requires the DEAD_LETTER strategy');
   }
   if (
     input.table.allowUncheckpointedExistingTable !== undefined &&

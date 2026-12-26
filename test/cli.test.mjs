@@ -111,6 +111,14 @@ test('runs CLI configuration and reports entrypoint errors', async (t) => {
                 error: 'invalid row',
               });
               observer.onEvent({
+                type: 'skipped',
+                topic: 'orders',
+                partition: 1,
+                offset: 7n,
+                error: 'invalid payload',
+                deadLetterTopic: 'orders.rejected',
+              });
+              observer.onEvent({
                 type: 'retry',
                 topic: 'orders',
                 delayMs: 250,
@@ -123,6 +131,7 @@ test('runs CLI configuration and reports entrypoint errors', async (t) => {
       });
       assert.match(stdout, /Started Tableflow.*orders.*warehouse\/orders/u);
       assert.match(stdout, /Skipped orders partition 2 offset 4: invalid row/u);
+      assert.match(stdout, /Sent to 'orders\.rejected' from orders partition 1 offset 7: invalid payload/u);
       assert.match(stdout, /Stopped Tableflow for 'orders'/u);
       assert.match(stderr, /Retrying Tableflow[\s\S]*250 ms[\s\S]*temporary failure[\s\S]*socket closed/u);
     } finally {

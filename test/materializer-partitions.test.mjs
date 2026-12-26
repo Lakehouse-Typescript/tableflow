@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { RestCatalog } from 'iceberg-typescript';
 import { decodeParquet } from 'iceberg-typescript/parquet';
-import { KafkaBrokerError } from 'kafka-platform/client';
+import { KafkaBrokerError, KafkaClient } from 'kafka-platform/client';
 import { DeltaTableWriter } from '../dist/delta-table.js';
 import { TableflowMaterializer } from '../dist/materializer.js';
 import { icebergSchemaForSources } from '../dist/schema-mapping.js';
@@ -427,4 +427,255 @@ test('reports a table commit that a rebalance overtakes', async (t) => {
   assert.notEqual(materializer.status.lastCommittedAt, undefined);
   // Partition 1 belongs to another worker now, so its group offset is not touched.
   assert.deepEqual(kafka.commits, []);
+});
+
+const deadLetters = { recordFailureStrategy: 'DEAD_LETTER', deadLetterTopic: 'orders.rejected' };
+const receipt = (partition) => ({ topic: deadLetters.deadLetterTopic, partition, baseOffset: 0n });
+
+function installDeadLetterProducer(t, send) {
+  t.mock.method(KafkaClient.prototype, 'fetchMetadata', async (topics, _timeout, autoCreate) => {
+    assert.deepEqual(topics, [deadLetters.deadLetterTopic]);
+    assert.equal(autoCreate, false);
+    return {
+      topics: [{ name: topics[0], errorCode: 0, partitions: [{ partitionIndex: 0 }, { partitionIndex: 1 }] }],
+    };
+  });
+  return t.mock.method(KafkaClient.prototype, 'send', send);
+}
+
+test('dead-letters only invalid records, preserving exact bytes and source positions', async (t) => {
+  const fileIO = memoryFileIO();
+  const controller = new AbortController();
+  const offset = 9007199254740993n;
+  const invalid = () => ({
+    offset,
+    timestamp: -1n,
+    key: new Uint8Array([1, 2, 3]).subarray(1),
+    value: Buffer.from([0xff, 0]),
+    headers: [
+      { key: 'x', value: null },
+      { key: 'x', value: Buffer.alloc(0) },
+      { key: 'y', value: Buffer.from([255]) },
+    ],
+  });
+  const kafka = installPartitionedKafka(t, {
+    logs: new Map([
+      [0, [{ id: 5 }, () => ({ value: null }), { id: 'bad' }]],
+      [3, [{ id: 6 }, invalid]],
+    ]),
+    assignment: [0, 3],
+    controller,
+  });
+  const send = installDeadLetterProducer(t, async ({ topic, messages, acks }) => {
+    assert.equal(topic, deadLetters.deadLetterTopic);
+    assert.equal(acks, -1);
+    assert.equal(kafka.commits.length, 0);
+    assert.equal((await writer(fileIO).load()).sourceOffsets.size, 0);
+    assert.deepEqual(
+      messages.map((message) => message.partition),
+      [0, 1],
+    );
+    const expectedKey = ['cluster', 'orders-table', 'orders', 3, String(offset)];
+    assert.deepEqual(JSON.parse(messages[1].key), expectedKey);
+    const envelope = JSON.parse(messages[1].value);
+    assert.equal(envelope.error.code, 'KAFKA_RECORD_INVALID');
+    assert.ok(envelope.error.message.length);
+    assert.deepEqual(envelope, {
+      version: 1,
+      clusterId: 'cluster',
+      groupId: 'orders-table',
+      topic: 'orders',
+      partition: 3,
+      offset: String(offset),
+      timestamp: '-1',
+      leaderEpoch: 0,
+      keyBase64: 'AgM=',
+      valueBase64: '/wA=',
+      headers: [
+        { key: 'x', valueBase64: null },
+        { key: 'x', valueBase64: '' },
+        { key: 'y', valueBase64: '/w==' },
+      ],
+      error: envelope.error,
+    });
+    return [receipt(1), receipt(0)];
+  });
+  const events = [];
+  const worker = new TableflowMaterializer(config(fileIO, { table: deadLetters }), {
+    onEvent: (event) => events.push(event),
+  });
+  await worker.run({ signal: controller.signal });
+  assert.equal(send.mock.callCount(), 1);
+  assert.deepEqual(
+    kafka.committed,
+    new Map([
+      [0, 3n],
+      [3, offset + 1n],
+    ]),
+  );
+  assert.deepEqual(await tableCoordinates(fileIO), ['0:0', '3:0']);
+  assert.equal(worker.status.recordsSkipped, 2n);
+  assert.equal(worker.status.tombstonesSkipped, 1n);
+  assert.equal(worker.status.toJSON().lastSkippedRecord.deadLetterTopic, deadLetters.deadLetterTopic);
+  assert.equal(
+    events.filter(
+      (event) => event.type === 'skipped' && event.deadLetterTopic === deadLetters.deadLetterTopic,
+    ).length,
+    2,
+  );
+});
+
+test('does not advance either checkpoint on incomplete or invalid dead-letter delivery', async (t) => {
+  for (const [name, receipts] of [
+    ['missing', [receipt(0)]],
+    ['duplicate', [receipt(0), receipt(0)]],
+    ['other topic', [receipt(0), { ...receipt(1), topic: 'orders' }]],
+    ['other partition', [receipt(0), receipt(2)]],
+    ['unknown offset', [receipt(0), { ...receipt(1), baseOffset: null }]],
+    ['negative offset', [receipt(0), { ...receipt(1), baseOffset: -1n }]],
+    ['permission denied', undefined],
+  ]) {
+    await t.test(name, async (t) => {
+      const fileIO = memoryFileIO();
+      const controller = new AbortController();
+      const kafka = installPartitionedKafka(t, {
+        logs: new Map([
+          [0, [{ id: 1 }, {}]],
+          [1, [{}]],
+        ]),
+        assignment: [0, 1],
+        controller,
+      });
+      installDeadLetterProducer(t, async () => {
+        if (!receipts) throw new KafkaBrokerError(29, 'denied');
+        return receipts;
+      });
+      const worker = new TableflowMaterializer(config(fileIO, { table: deadLetters }));
+      await assert.rejects(worker.run({ signal: controller.signal }), {
+        code: 'MATERIALIZATION_FAILED',
+        message: /orders.rejected/u,
+      });
+      assert.equal(kafka.commits.length, 0);
+      assert.equal(worker.status.recordsSkipped, 0n);
+      assert.equal(worker.status.recordsWritten, 0n);
+      assert.equal((await writer(fileIO).load()).sourceOffsets.size, 0);
+      assert.deepEqual(await tableCoordinates(fileIO), []);
+    });
+  }
+});
+
+test('retries transient dead-letter failures with the same key before the first table exists', async (t) => {
+  const fileIO = memoryFileIO();
+  const controller = new AbortController();
+  let commitAttempts = 0;
+  const kafka = installPartitionedKafka(t, {
+    logs: new Map([[0, [() => ({ key: null, value: null })]]]),
+    assignment: [0],
+    controller,
+    beforeCommit() {
+      if (++commitAttempts === 1) throw new KafkaBrokerError(7, 'timeout');
+    },
+  });
+  const sent = [];
+  installDeadLetterProducer(t, async ({ messages }) => {
+    sent.push(messages);
+    if (sent.length === 1) throw new KafkaBrokerError(7, 'timeout');
+    return [receipt(0)];
+  });
+  const worker = new TableflowMaterializer(
+    config(fileIO, {
+      table: { ...deadLetters, writeMode: 'UPSERT', batch: { maxWaitMs: 0 } },
+    }),
+  );
+  await worker.run({ signal: controller.signal });
+  assert.equal(sent.length, 2);
+  assert.deepEqual(sent[0], sent[1]);
+  assert.equal(JSON.parse(sent[0][0].value).valueBase64, null);
+  assert.equal(worker.status.recordsSkipped, 1n);
+  assert.equal(fileIO.files.size, 0);
+  assert.equal(commitAttempts, 2);
+  assert.equal(kafka.committed.get(0), 1n);
+});
+
+test('abandons a dead-letter batch if ownership changes during delivery', async (t) => {
+  const controller = new AbortController();
+  const fileIO = memoryFileIO();
+  const kafka = installPartitionedKafka(t, {
+    logs: new Map([[0, [{}]]]),
+    assignment: [0],
+    controller,
+  });
+  const send = installDeadLetterProducer(t, async () => {
+    await kafka.reassign([], { immediately: true });
+    return [receipt(0)];
+  });
+  const worker = new TableflowMaterializer(config(fileIO, { table: deadLetters }));
+  await worker.run({ signal: controller.signal });
+  assert.equal(send.mock.callCount(), 1);
+  assert.equal(worker.status.recordsSkipped, 0n);
+  assert.equal(kafka.commits.length, 0);
+});
+
+test('replays a partially delivered batch before committing an empty Iceberg checkpoint', async (t) => {
+  const warehouse = icebergWarehouse(t);
+  warehouse.recreate();
+  await warehouse.commit([row(0, 0, 10)], { 0: 1 });
+  const invalid = () => ({ value: Buffer.alloc(220_000, 0xff) });
+  const logs = new Map([[0, [{ id: 10 }, invalid, invalid]]]);
+  const options = icebergConfig();
+  Object.assign(options.table, deadLetters);
+  const originalKeys = [];
+  const controller = new AbortController();
+  const kafka = installPartitionedKafka(t, { logs, assignment: [0], controller });
+  let failing = true;
+  const producer = installDeadLetterProducer(t, async ({ messages }) => {
+    assert.deepEqual(warehouse.checkpoint(), { 0: '1' });
+    assert.equal(messages.length, 1);
+    if (failing) {
+      originalKeys.push(messages[0].key);
+      if (originalKeys.length === 2) throw new Error('publisher unavailable');
+    } else {
+      assert.equal(messages[0].key, originalKeys.shift());
+    }
+    return [receipt(0)];
+  });
+  const first = new TableflowMaterializer(options);
+  await assert.rejects(first.run({ signal: controller.signal }), { code: 'MATERIALIZATION_FAILED' });
+  assert.equal(kafka.commits.length, 0);
+  assert.equal(first.status.recordsSkipped, 0n);
+  assert.deepEqual(warehouse.checkpoint(), { 0: '1' });
+  assert.equal(originalKeys.length, 2);
+
+  failing = false;
+  // Drop the old consumer's in-memory poll position on restart.
+  await kafka.reassign([], { immediately: true });
+  await kafka.reassign([0]);
+  const restarted = new TableflowMaterializer(options);
+  await restarted.run({ signal: controller.signal });
+  assert.equal(producer.mock.callCount(), 4);
+  assert.equal(originalKeys.length, 0);
+  assert.equal(restarted.status.recordsSkipped, 2n);
+  assert.deepEqual(warehouse.coordinates(), ['0:0']);
+  assert.deepEqual(warehouse.checkpoint(), { 0: '3' });
+  assert.equal(kafka.committed.get(0), 3n);
+});
+
+test('stopping while waiting for Kafka leaves the batch uncommitted', async (t) => {
+  const fileIO = memoryFileIO();
+  const controller = new AbortController();
+  const kafka = installPartitionedKafka(t, {
+    logs: new Map([[0, [{}]]]),
+    assignment: [0],
+    controller,
+  });
+  const send = installDeadLetterProducer(t, async () => {
+    queueMicrotask(() => controller.abort());
+    return new Promise(() => {});
+  });
+  const worker = new TableflowMaterializer(config(fileIO, { table: deadLetters }));
+  await worker.run({ signal: controller.signal });
+  assert.equal(send.mock.callCount(), 1);
+  assert.equal(worker.status.state, 'stopped');
+  assert.equal(worker.status.recordsSkipped, 0n);
+  assert.equal(kafka.commits.length, 0);
 });

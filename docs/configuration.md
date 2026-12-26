@@ -139,7 +139,8 @@ enables the local adapter for development.
 | `table.format` | No | `ICEBERG` | Selects Iceberg or Delta output. |
 | `table.writeMode` | No | `APPEND` | Selects append or keyed upsert writes. |
 | `table.icebergMergeOnRead` | No | `false` | Enables Iceberg merge-on-read for UPSERT and sets the table's `write.merge.mode` property. |
-| `table.recordFailureStrategy` | No | `FAIL` | Keep invalid Kafka records at the current checkpoint (`FAIL`) or skip them while recording their offsets (`SKIP`). |
+| `table.recordFailureStrategy` | No | `FAIL` | Stop on invalid records (`FAIL`), skip them (`SKIP`), or save them in Kafka before continuing (`DEAD_LETTER`). |
+| `table.deadLetterTopic` | Only for `DEAD_LETTER` | None | Destination topic on the source Kafka cluster. |
 | `table.metadataColumnNamingScheme` | No | `PORTABLE` | Selects the source metadata column names. |
 | `table.allowUncheckpointedExistingTable` | No | `false` | Allow an existing table with no saved Tableflow checkpoint to begin from the configured Kafka group position. |
 | `table.batch.maxRecords` | No | `10000` | Maximum records per table commit. |
@@ -154,9 +155,9 @@ commit immediately. The byte estimate includes payload expansion and per-record
 overhead. A single record larger than the limit is committed on its own.
 Full batches already in the buffer are committed before the next poll.
 
-`SKIP` applies to invalid Kafka record payloads, keys, required values, and
-records whose schema ID the registry confirms is unregistered. It
-persists skipped offsets with the rest of the batch, including an empty commit
+`SKIP` and `DEAD_LETTER` apply to invalid Kafka record payloads, keys, required
+values, and records whose schema ID the registry confirms is unregistered.
+Both save skipped offsets with the rest of the batch, including an empty commit
 when an output table exists and the batch produces no rows. Schema Registry,
 catalog, and storage failures remain visible as run failures. The materializer
 status reports the skipped record count and the latest skipped record's topic,
@@ -166,6 +167,57 @@ position; the first successful table write establishes the table checkpoint.
 
 The shared configuration requires `table.namespace` for both output formats.
 Delta writes use `delta.location` as the table location.
+
+## Dead-letter topic
+
+Create a separate Kafka topic such as `orders.rejected` on the source cluster.
+Grant the materializer permission to describe and write to it. Set the two
+options in your existing `table` object in the CLI or TypeScript configuration.
+
+```json
+{
+  "namespace": ["analytics"],
+  "recordFailureStrategy": "DEAD_LETTER",
+  "deadLetterTopic": "orders.rejected"
+}
+```
+
+For example, if offsets 10 and 12 are valid and 11 is malformed, Tableflow sends
+11 to `orders.rejected`. It waits for Kafka acknowledgements (`acks: -1`) for
+every destination partition before writing the valid rows and checkpoint 13.
+This also applies to a batch with no valid rows. If delivery fails, the batch
+stays uncommitted. Transient failures retry with backoff. Leave
+`kafka.transactionalId` unset and `kafka.enable2Pc` disabled.
+
+Delivery is **at least once**. A restart or rebalance after publication and
+before the table commit can repeat a rejection. Deduplicate using the Kafka
+key, a JSON array of `[clusterId, groupId, topic, partition, offset]`. Use a
+fresh group or destination when recreating a source topic with reused offsets.
+Tableflow routes each record to its source partition number modulo the number
+of destination partitions.
+
+The UTF-8 JSON value follows the exported `TableflowDeadLetter` type. Version 1
+includes the key fields above, `timestamp` in milliseconds, `leaderEpoch`,
+`error.code`, `error.message`, `keyBase64`, `valueBase64` and an ordered
+`headers` array of `{ key, valueBase64 }`. Offsets and timestamps are decimal
+strings. Base64 preserves the original bytes, including any schema framing.
+Null stays `null` and empty bytes become `""`. To recover a rejected value
+from a Kafka consumer record in Node.js, use
+
+```ts
+import type { TableflowDeadLetter } from 'tableflow';
+
+function originalValue(record: { value: Uint8Array }) {
+  const entry: TableflowDeadLetter = JSON.parse(Buffer.from(record.value).toString('utf8'));
+  if (entry.version !== 1) throw new Error('Unsupported dead-letter version');
+  return entry.valueBase64 === null ? null : Buffer.from(entry.valueBase64, 'base64');
+}
+```
+
+Restrict read access and set retention for the original payloads and headers.
+Allow room for base64 expansion and the JSON envelope in the topic's message
+size limit. An oversized rejection blocks the batch. The `skipped` event and
+`status.lastSkippedRecord` include `deadLetterTopic` after successful processing.
 
 ## Delta output
 

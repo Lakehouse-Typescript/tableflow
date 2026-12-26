@@ -100,8 +100,9 @@ export async function main(
         if (event.type === 'started') {
           process.stdout.write(`Started Tableflow for '${event.topic}' into '${event.table}'.\n`);
         } else if (event.type === 'skipped') {
+          const action = event.deadLetterTopic ? `Sent to '${event.deadLetterTopic}' from` : 'Skipped';
           process.stdout.write(
-            `Skipped ${event.topic} partition ${event.partition} offset ${event.offset}: ${event.error}\n`,
+            `${action} ${event.topic} partition ${event.partition} offset ${event.offset}: ${event.error}\n`,
           );
         } else if (event.type === 'stopped') {
           process.stdout.write(`Stopped Tableflow for '${event.topic}'.\n`);

@@ -4,6 +4,7 @@
 
 - Describe raw JSON values with an inline schema or infer a schema from samples.
 - Decode Avro, JSON Schema and Protobuf records through Confluent Schema Registry.
+- Save invalid records and their original bytes in a [dead-letter topic](docs/configuration.md#dead-letter-topic).
 
 ## Write lakehouse tables
 
