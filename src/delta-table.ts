@@ -33,6 +33,7 @@ const SOURCE_CLUSTER_ID_PROPERTY = 'tableflow.kafka.cluster.id';
 const SOURCE_MARKER_FILE = '_tableflow_source.json';
 const SOURCE_CLUSTER_MARKER_FILE = '_tableflow_source_cluster.json';
 const MAX_COMMIT_ATTEMPTS = 5;
+const MERGE_UPLOAD_CONCURRENCY = 4;
 const SOURCE_TXN_PREFIX = 'tableflow-source:';
 const SOURCE_OFFSET_FORMAT_SUFFIX = ':source-offset-format-v1';
 const SUPPORTED_DELTA_ACTIONS = new Set(['metaData', 'protocol', 'txn', 'add', 'remove', 'commitInfo']);
@@ -1464,9 +1465,9 @@ export class DeltaTableWriter {
           input: AsyncIterable<Record<string, unknown>> | Iterable<Record<string, unknown>>,
         ) => {
           const buffers = new Map<number, Record<string, unknown>[]>();
-          const flush = async (bucket: number, buffer: Record<string, unknown>[]) => {
-            if (!buffer.length) return;
-            const file = await this.#writeDataFile(buffer, snapshot.schema, signal, mergeColumns, bucket);
+          const write = (bucket: number, buffer: Record<string, unknown>[]) =>
+            this.#writeDataFile(buffer, snapshot.schema, signal, mergeColumns, bucket);
+          const staged = (file: { fullPath: string; add: DeltaAddFile }) => {
             stagedPaths.push(file.fullPath);
             actions.push({ add: file.add });
           };
@@ -1480,11 +1481,22 @@ export class DeltaTableWriter {
             if (!buffer) buffers.set(bucket, (buffer = []));
             buffer.push(row);
             if (buffer.length >= MERGE_FILE_ROWS) {
-              await flush(bucket, buffer);
+              staged(await write(bucket, buffer));
               buffers.set(bucket, []);
             }
           }
-          for (const [bucket, buffer] of buffers) await flush(bucket, buffer);
+          // These buckets are independent. Wait for the entire group even on error so
+          // cleanup sees every successful upload and the log keeps its original order.
+          const remaining = [...buffers].filter(([, buffer]) => buffer.length > 0);
+          for (let i = 0; i < remaining.length; i += MERGE_UPLOAD_CONCURRENCY) {
+            const group = remaining.slice(i, i + MERGE_UPLOAD_CONCURRENCY);
+            const results = await Promise.allSettled(group.map(([bucket, buffer]) => write(bucket, buffer)));
+            for (const result of results) {
+              if (result.status === 'fulfilled') staged(result.value);
+            }
+            const failure = results.find((result) => result.status === 'rejected');
+            if (failure) throw failure.reason;
+          }
         };
         try {
           async function* retainedRows(this: DeltaTableWriter) {

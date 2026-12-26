@@ -2004,3 +2004,42 @@ function validAdd(overrides = {}) {
 function validRemove(overrides = {}) {
   return { path: 'part-file.parquet', dataChange: true, ...overrides };
 }
+
+test('Delta UPSERT waits for sibling uploads and cleans up the whole failed group', async () => {
+  let running = 0;
+  let peak = 0;
+  let calls = 0;
+  const { io, files } = memoryFileIO({
+    async onWrite(path) {
+      if (!path.endsWith('.parquet')) return;
+      running++;
+      peak = Math.max(peak, running);
+      try {
+        if (++calls === 2) throw new Error('upload failed');
+        await new Promise((resolve) => setImmediate(resolve));
+      } finally {
+        running--;
+      }
+    },
+  });
+  const writer = writerFor(io);
+  await writer.ensureSchema(schema);
+  const before = [...files.keys()];
+  const rows = Array.from({ length: 100 }, (_, i) => ({
+    cflt_key: String(i),
+    partition: 0,
+    value: String(i),
+  }));
+  const merge = () => writer.upsert(rows, [], ['cflt_key', 'partition'], checkpoint(100));
+  await assert.rejects(merge(), /upload failed/);
+  assert.equal(running, 0);
+  assert.ok(peak > 1 && peak <= 4);
+  assert.deepEqual([...files.keys()], before);
+  const snapshot = await merge();
+  assert.ok(peak <= 4);
+  assert.equal(snapshot.version, 1n);
+  assert.deepEqual(
+    (await activeRows(io, snapshot)).sort((a, b) => Number(a.value) - Number(b.value)),
+    rows,
+  );
+});
