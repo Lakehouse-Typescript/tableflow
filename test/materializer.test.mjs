@@ -378,6 +378,13 @@ test('reports a stalled commit and resumes after a retry', async (t) => {
   const resumed = events.find((event) => event.type === 'resumed');
   assert.ok(stalled);
   assert.equal(stalledStatus.stalledSince, stalled.since);
+  assert.deepEqual(stalledStatus.stall, stalled.stall);
+  assert.equal(stalled.stall.operation, 'commit');
+  assert.equal(stalled.stall.retryAttempt, 1);
+  assert.equal(stalled.stall.pendingRecords, 1);
+  assert.deepEqual(stalled.stall.partitions, [{ partition: 0, nextOffset: '1', checkpoint: '1' }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(stalledStatus)).stall, stalled.stall);
+  assert.equal(materializer.status.stall, undefined);
   assert.equal(resumed.since, stalled.since);
   assert.equal(metrics.filter((metric) => metric.name === 'stalls').length, 1);
   assert.equal(materializer.status.stalledSince, undefined);
@@ -442,6 +449,9 @@ test('reports a stall while records are waiting for a batch', async (t) => {
     { onEvent: (event) => events.push(event) },
   );
   await materializer.run({ signal: controller.signal });
+  const stall = events.find((event) => event.type === 'stalled').stall;
+  assert.equal(stall.operation, 'poll');
+  assert.deepEqual(stall.partitions, [{ partition: 0, nextOffset: '1' }]);
   assert.deepEqual(
     events.filter((event) => ['stalled', 'resumed'].includes(event.type)).map((event) => event.type),
     ['stalled', 'resumed'],

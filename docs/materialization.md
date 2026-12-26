@@ -188,6 +188,12 @@ const materializer = new TableflowMaterializer(config, {
 
 When a batch waits five minutes for commit progress, Tableflow emits a
 `stalled` event, a `stalls` metric and a process warning. Retrying continues.
+The event and status include a `stall` snapshot with the pending operation, retry
+attempt, local assignment revision and pending record count. For each pending
+partition, `nextOffset` is one past the highest pending offset and `checkpoint`
+is the known table resume offset, when available. Both use decimal strings.
+These observations require no broker requests. The table checkpoint can
+advance before Kafka commits and before a `committed` callback arrives.
 The status exposes `stalledSince` until the next successful commit, which
 emits a `resumed` event. Set `stallTimeoutMs` to adjust the interval or use
 zero to disable reporting. Idle topics do not trigger the warning.

@@ -358,6 +358,19 @@ interface SkippedRecord<Offset> {
   readonly deadLetterTopic?: string;
 }
 
+/** Local observations captured when the progress timer expires. */
+export interface TableflowStall {
+  readonly operation: 'poll' | 'position' | 'materialize' | 'commit' | 'rewind';
+  readonly retryAttempt: number;
+  readonly assignmentRevision: number;
+  readonly pendingRecords: number;
+  readonly partitions: readonly {
+    readonly partition: number;
+    readonly nextOffset: string;
+    readonly checkpoint?: string;
+  }[];
+}
+
 export interface TableflowMaterializerStatus {
   readonly state: 'starting' | 'running' | 'stopped' | 'failed';
   readonly topic: string;
@@ -370,6 +383,7 @@ export interface TableflowMaterializerStatus {
   readonly tombstonesDeleted: bigint;
   readonly lastCommittedAt: string | undefined;
   readonly stalledSince?: string;
+  readonly stall?: TableflowStall;
   readonly lastError: string | undefined;
   readonly lastErrorCause: unknown;
   toJSON(): TableflowMaterializerStatusJson;
@@ -387,6 +401,7 @@ export interface TableflowMaterializerStatusJson {
   readonly tombstonesDeleted: string;
   readonly lastCommittedAt: string | undefined;
   readonly stalledSince?: string;
+  readonly stall?: TableflowStall;
   readonly lastError: string | undefined;
   readonly lastErrorCause: string | undefined;
 }
@@ -421,7 +436,7 @@ export type TableflowMaterializerEvent =
   | { type: 'started' | 'stopped'; topic: string; table: string }
   | { type: 'retry'; topic: string; attempt: number; delayMs: number; error: unknown }
   | { type: 'committed'; topic: string; records: number; written: number; at: string }
-  | { type: 'stalled'; topic: string; since: string }
+  | { type: 'stalled'; topic: string; since: string; stall: TableflowStall }
   | { type: 'resumed'; topic: string; since: string; at: string }
   | ({ type: 'skipped' } & SkippedRecord<bigint>)
   | { type: 'checkpoint_failed'; topic: string; error: unknown }
@@ -485,6 +500,7 @@ export class TableflowMaterializer {
   #assignmentRevision = 0;
   #lastCommittedAt: string | undefined;
   #stalledSince: string | undefined;
+  #stall: TableflowStall | undefined;
   #lastError: string | undefined;
   #lastErrorCause: unknown;
   #runStarted = false;
@@ -539,7 +555,7 @@ export class TableflowMaterializer {
       tombstonesSkipped: this.#tombstonesSkipped,
       tombstonesDeleted: this.#tombstonesDeleted,
       lastCommittedAt: this.#lastCommittedAt,
-      ...(this.#stalledSince === undefined ? {} : { stalledSince: this.#stalledSince }),
+      ...(this.#stalledSince === undefined ? {} : { stalledSince: this.#stalledSince, stall: this.#stall! }),
       lastError: this.#lastError,
       lastErrorCause: this.#lastErrorCause,
     };
@@ -558,20 +574,44 @@ export class TableflowMaterializer {
     let hasRunFailure = false;
     const stallTimeoutMs = this.#config.stallTimeoutMs ?? 300_000;
     let stallTimer: ReturnType<typeof setTimeout> | undefined;
+    let operation: TableflowStall['operation'] = 'poll';
+    let retryAttempt = 0;
+    let buffered: KafkaConsumerRecord[] = [];
+    let active: readonly KafkaConsumerRecord[] = [];
     const watchProgress = (): void => {
       if (stallTimeoutMs === 0 || stallTimer !== undefined) return;
       const since = new Date().toISOString();
       stallTimer = setTimeout(() => {
         this.#stalledSince = since;
         const topic = this.#config.kafka.topic;
+        // Never await broker I/O from the watchdog. Walk the pending records
+        // only on timeout, and expose offsets without keys, headers or values.
+        const pending = nextSourceOffsets(nextSourceOffsets(new Map(), active), buffered);
+        const stall: TableflowStall = Object.freeze({
+          operation,
+          retryAttempt,
+          assignmentRevision: this.#assignmentRevision,
+          pendingRecords: active.length + buffered.length,
+          partitions: Object.freeze(
+            [...pending].map(([key, value]) => {
+              const checkpoint = this.#sourceOffsets.get(key)?.nextOffset;
+              return Object.freeze({
+                partition: value.partition,
+                nextOffset: String(value.nextOffset),
+                ...(checkpoint === undefined ? {} : { checkpoint: String(checkpoint) }),
+              });
+            }),
+          ),
+        });
+        this.#stall = stall;
         process.emitWarning(
-          `Tableflow has made no commit progress for topic '${topic}' for ${stallTimeoutMs}ms`,
+          `Tableflow has made no commit progress for topic '${topic}' for ${stallTimeoutMs}ms during ${operation} (${stall.pendingRecords} pending records, retry ${retryAttempt})`,
           {
             code: 'TABLEFLOW_STALLED',
             type: 'TableflowWarning',
           },
         );
-        this.#emitEvent({ type: 'stalled', topic, since });
+        this.#emitEvent({ type: 'stalled', topic, since, stall });
         this.#emitMetric('stalls', 1);
       }, stallTimeoutMs);
       stallTimer.unref();
@@ -581,6 +621,8 @@ export class TableflowMaterializer {
       stallTimer = undefined;
       const since = this.#stalledSince;
       this.#stalledSince = undefined;
+      this.#stall = undefined;
+      active = [];
       if (resumed && since !== undefined) {
         this.#emitEvent({
           type: 'resumed',
@@ -596,7 +638,6 @@ export class TableflowMaterializer {
         this.#emitEvent({ type: 'stopped', topic: this.#config.kafka.topic, table: this.status.table });
         return;
       }
-      let retryAttempt = 0;
       for (;;) {
         try {
           await this.#identifyKafkaCluster(signal);
@@ -628,7 +669,6 @@ export class TableflowMaterializer {
       const maxBytes = batchConfig?.maxBytes ?? defaultBatchBytes;
       const maxBufferedBytes = this.#config.maxBufferedBytes ?? defaultMaxBufferedBytes;
       const maxWaitMs = batchConfig ? (batchConfig.maxWaitMs ?? 1_000) : 0;
-      let buffered: KafkaConsumerRecord[] = [];
       let bufferedBytes = 0;
       let bufferedSince = 0;
       let bufferedRevision = this.#assignmentRevision;
@@ -656,6 +696,7 @@ export class TableflowMaterializer {
               : pollTimeout.signal
             : signal;
           try {
+            operation = 'poll';
             polled = await consumer.poll(pollSignal ? { signal: pollSignal } : {});
             this.#lastError = undefined;
             this.#lastErrorCause = undefined;
@@ -672,9 +713,16 @@ export class TableflowMaterializer {
           }
         }
         retryAttempt = 0;
+        active = polled;
+        operation = 'position';
+        if (polled.length > 0) watchProgress();
         await this.#recordStartingOffsets(buffered, polled, signal);
+        active = [];
         if (bufferedRevision !== this.#assignmentRevision) {
+          operation = 'rewind';
+          active = polled;
           await this.#rewindBatch(buffered.concat(polled));
+          clearProgressWatch();
           buffered = [];
           bufferedBytes = 0;
           bufferedSince = 0;
@@ -715,17 +763,20 @@ export class TableflowMaterializer {
           batchRecords = buffered.splice(0, count);
           bufferedBytes -= bytes;
         }
+        active = batchRecords;
         const recordsWrittenBefore = this.#recordsWritten;
         let materialized = false;
         for (;;) {
           try {
             const discardBuffered = async (): Promise<void> => {
+              operation = 'rewind';
               await this.#rewindBatch(batchRecords.concat(buffered));
               buffered = [];
               bufferedBytes = 0;
               bufferedSince = 0;
               bufferedRevision = this.#assignmentRevision;
             };
+            operation = 'materialize';
             if (
               !materialized &&
               (bufferedRevision !== this.#assignmentRevision ||
@@ -743,6 +794,7 @@ export class TableflowMaterializer {
               await discardBuffered();
             } else {
               try {
+                operation = 'commit';
                 await consumer.commit(offsetCommits(batchRecords, this.#sourceOffsets));
               } catch (cause) {
                 if (!isKafkaRebalanceError(cause)) throw cause;

@@ -2,6 +2,7 @@ export { TableflowError, getTableflowErrorCode } from './errors.js';
 export type { TableflowErrorCode } from './errors.js';
 export { TableflowMaterializer } from './materializer.js';
 export type {
+  TableflowStall,
   TableflowMaterializerEvent,
   TableflowMaterializerObserver,
   TableflowMaterializerStatus,
