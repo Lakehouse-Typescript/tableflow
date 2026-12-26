@@ -1,18 +1,24 @@
 # Releasing
 
-Configure npm trusted publishing for this repository once:
+Update the version in `package.json` and the lockfile. Run the release checks
+from a clean checkout of the release commit.
 
 ```sh
-npm exec --yes --package=npm@latest -- npm trust github tableflow \
-  --repository Lakehouse-Typescript/tableflow \
-  --file release.yml \
-  --allow-publish
+npm ci
+npm run lint
+npm test
+npm run check:package
 ```
 
-This connects the package to the `release.yml` GitHub Actions workflow through
-OIDC. npm creates a provenance statement for each automated publish.
+Confirm that the required Kafka and Schema Registry versions are available
+on npm. Use npm CLI 11.15 or later to pack and stage Tableflow.
 
-Update the package version, run the release checks, and publish a
-GitHub release with the matching `v<version>` tag. The release workflow verifies
-the tag, runs lint and tests, builds the package, and publishes it to npm. Check
-the workflow and published package after each release.
+```sh
+archive=$(npm pack --silent) && npm stage publish "./$archive" --access public
+```
+
+Open **Staged Packages** in your npm account. Check the version and checksum,
+then approve the package with two-factor authentication. Verify the published
+version with `npm view tableflow version`.
+
+Publish GitHub release notes separately using the matching `v<version>` tag.
