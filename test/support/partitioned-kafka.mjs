@@ -16,6 +16,8 @@ export function installPartitionedKafka(
     controller,
     beforePoll,
     beforeCommit,
+    beforeSeek,
+    beforePosition,
     idlePolls = 1,
   },
 ) {
@@ -83,10 +85,12 @@ export function installPartitionedKafka(
       return records;
     },
     async position({ partition }) {
+      await beforePosition?.(partition);
       if (!positions.has(partition)) throw new Error(`Partition ${partition} is not assigned`);
       return positions.get(partition);
     },
     async seek({ partition }, offset) {
+      await beforeSeek?.(partition, offset);
       seeks.push({ partition, offset });
       positions.set(partition, offset);
     },

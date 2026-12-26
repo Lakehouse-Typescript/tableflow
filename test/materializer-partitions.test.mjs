@@ -333,6 +333,158 @@ test('reloads idle partitions from the beginning after an Iceberg table is recre
   assert.deepEqual(warehouse.coordinates(), ['0:0', '0:1', '0:2', '0:3', '1:0', '1:1']);
 });
 
+test('replays every assigned partition after an Iceberg rollback mid-batch', async (t) => {
+  for (const scenario of ['schema update', 'partial seek failure', 'source marker retry']) {
+    await t.test(scenario, async (t) => {
+      const warehouse = icebergWarehouse(t);
+      const table = warehouse.recreate();
+      const retained = [row(0, 0, 0), row(0, 1, 1)];
+      await warehouse.commit(retained, { 0: 2, 1: 0 });
+      await warehouse.commit([row(0, 2, 2), row(0, 3, 3), row(1, 0, 100)], { 0: 4, 1: 1 });
+      const rollback = () => {
+        table.rows.splice(retained.length);
+        table.metadata['current-snapshot-id'] = 1;
+      };
+      const options = icebergConfig();
+      const transient = Object.assign(new Error('temporary failure'), { code: 'ECONNRESET' });
+      if (scenario === 'schema update') {
+        options.sourceSchemas.value.schema = {
+          ...jsonSchema,
+          properties: { ...jsonSchema.properties, note: { type: 'string' } },
+        };
+        const update = table.updateSchema.bind(table);
+        table.updateSchema = async (change) => {
+          rollback();
+          return update(change);
+        };
+      }
+      const controller = new AbortController();
+      let failedSeek = false;
+      const kafka = installPartitionedKafka(t, {
+        // Partition 1 is idle at the old checkpoint. Only a full rewind can recover it.
+        logs: new Map([
+          [0, log(6)],
+          [1, log(1, 100)],
+        ]),
+        assignment: [0, 1],
+        controller,
+        async beforePoll(poll) {
+          if (poll !== 2) return;
+          if (scenario === 'partial seek failure') rollback();
+          if (scenario === 'source marker retry') {
+            const replacement = warehouse.recreate();
+            await warehouse.commit(retained, { 0: 2, 1: 0 });
+            t.mock.method(
+              replacement,
+              'updateProperties',
+              async () => {
+                throw transient;
+              },
+              { times: 1 },
+            );
+          }
+        },
+        beforeSeek(partition, offset) {
+          if (scenario === 'partial seek failure' && partition === 1 && offset === 0n && !failedSeek) {
+            failedSeek = true;
+            throw transient;
+          }
+        },
+      });
+      const retries = [];
+      const worker = new TableflowMaterializer(options, {
+        onEvent: (event) => {
+          if (event.type === 'retry') retries.push(event);
+        },
+      });
+      await worker.run({ signal: controller.signal });
+      assert.equal(retries.length, scenario === 'schema update' ? 0 : 1);
+      assert.deepEqual(warehouse.coordinates(), ['0:0', '0:1', '0:2', '0:3', '0:4', '0:5', '1:0']);
+      assert.deepEqual(warehouse.checkpoint(), { 0: '6', 1: '1' });
+      assert.deepEqual(
+        kafka.committed,
+        new Map([
+          [0, 6n],
+          [1, 1n],
+        ]),
+      );
+      assert.equal(worker.status.recordsWritten, 5n);
+    });
+  }
+});
+
+test('keeps checkpoint-only progress when another partition creates the Delta table', async (t) => {
+  const fileIO = memoryFileIO();
+  const logs = new Map([
+    [0, [() => ({ value: null })]],
+    [1, log(1, 100)],
+  ]);
+  const options = config(fileIO, { table: { batch: { maxRecords: 1, maxWaitMs: 0 } } });
+  const first = new AbortController();
+  const kafka = installPartitionedKafka(t, { logs, assignment: [0, 1], controller: first });
+  const worker = new TableflowMaterializer(options);
+  await worker.run({ signal: first.signal });
+  assert.equal(worker.status.tombstonesSkipped, 1n);
+  assert.deepEqual((await writer(fileIO).load()).sourceOffsets, offsets({ 0: 1, 1: 1 }));
+  t.mock.restoreAll();
+  const second = new AbortController();
+  installPartitionedKafka(t, { logs, assignment: [0, 1], committed: kafka.committed, controller: second });
+  const restart = new TableflowMaterializer(options);
+  await restart.run({ signal: second.signal });
+  assert.equal(restart.status.recordsRead, 0n);
+});
+
+test('waits for idle Kafka positions before the first Delta checkpoint', async (t) => {
+  const fileIO = memoryFileIO();
+  const logs = new Map([
+    [0, []],
+    [1, log(3, 100)],
+  ]);
+  const options = config(fileIO, { kafka: { autoOffsetReset: 'latest' } });
+  const first = new AbortController();
+  let attempts = 0;
+  installPartitionedKafka(t, {
+    logs,
+    assignment: [0, 1],
+    controller: first,
+    idlePolls: 2,
+    beforePoll(poll) {
+      if (poll === 2) logs.get(0).push({ id: 0 });
+    },
+    beforePosition(partition) {
+      if (partition === 1 && ++attempts <= 2) throw new KafkaBrokerError(7, 'position timeout');
+    },
+  });
+  await new TableflowMaterializer(options).run({ signal: first.signal });
+  t.mock.restoreAll();
+  logs.get(1).push({ id: 103 });
+  const second = new AbortController();
+  installPartitionedKafka(t, { logs, assignment: [0, 1], controller: second });
+  await new TableflowMaterializer(options).run({ signal: second.signal });
+  assert.deepEqual(await tableCoordinates(fileIO), ['0:0', '1:3']);
+});
+
+test('fails before writing if Kafka denies a partition position lookup', async (t) => {
+  const fileIO = memoryFileIO();
+  const controller = new AbortController();
+  const denied = new KafkaBrokerError(29, 'denied');
+  const kafka = installPartitionedKafka(t, {
+    logs: new Map([
+      [0, log(1)],
+      [1, []],
+    ]),
+    assignment: [0, 1],
+    controller,
+    beforePosition(partition) {
+      if (partition === 1) throw denied;
+    },
+  });
+  const worker = new TableflowMaterializer(config(fileIO));
+  await assert.rejects(worker.run({ signal: controller.signal }), (error) => error === denied);
+  assert.equal(kafka.commits.length, 0);
+  assert.equal(fileIO.files.size, 0);
+});
+
 test('keeps its starting position when another worker makes the first commit', async (t) => {
   const warehouse = icebergWarehouse(t);
   const logs = new Map([[1, log(3, 100)]]);

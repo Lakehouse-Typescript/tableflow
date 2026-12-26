@@ -39,6 +39,12 @@ interface SourceOffset {
   nextOffset: bigint;
 }
 
+interface BatchCheckpoint {
+  readonly offsets: ReadonlyMap<string, SourceOffset>;
+  readonly reset: boolean;
+  readonly hasTable: boolean;
+}
+
 const defaultBatchRecords = 10_000;
 const defaultBatchBytes = 32 * 1024 * 1024;
 const defaultUpsertBatchWaitMs = 25;
@@ -285,6 +291,18 @@ function rowForTable(row: Record<string, unknown>, schema: Schema): Record<strin
 
 function offsetKey(topic: string, partition: number): string {
   return `${topic}\u0000${partition}`;
+}
+
+function firstSourceOffsets(...batches: (readonly KafkaConsumerRecord[])[]): Map<string, bigint> {
+  const first = new Map<string, bigint>();
+  for (const records of batches) {
+    for (const record of records) {
+      const key = offsetKey(record.topic, record.partition);
+      const previous = first.get(key);
+      if (previous === undefined || record.offset < previous) first.set(key, record.offset);
+    }
+  }
+  return first;
 }
 
 function nextSourceOffsets(
@@ -672,6 +690,29 @@ export class TableflowMaterializer {
       let bufferedBytes = 0;
       let bufferedSince = 0;
       let bufferedRevision = this.#assignmentRevision;
+      // Finish the position operation before polling, writing or committing again.
+      // A partial seek must never send a discarded batch back through the writer.
+      const retryPosition = async (readOrSeek: () => Promise<void>): Promise<void> => {
+        for (;;) {
+          try {
+            await readOrSeek();
+            retryAttempt = 0;
+            return;
+          } catch (cause) {
+            if (isAbortFailure(cause, signal) || !isRetryableMaterializationError(cause)) throw cause;
+            await this.#waitForRetry(cause, retryAttempt++, signal);
+          }
+        }
+      };
+      const discardBuffered = async (records: readonly KafkaConsumerRecord[]): Promise<void> => {
+        operation = 'rewind';
+        const first = firstSourceOffsets(records, buffered);
+        await retryPosition(() => this.#rewindBatch(first));
+        buffered = [];
+        bufferedBytes = 0;
+        bufferedSince = 0;
+        bufferedRevision = this.#assignmentRevision;
+      };
       while (!signal?.aborted) {
         if (buffered.length > 0) watchProgress();
         let polled: readonly KafkaConsumerRecord[] = [];
@@ -716,19 +757,13 @@ export class TableflowMaterializer {
         active = polled;
         operation = 'position';
         if (polled.length > 0) watchProgress();
-        await this.#recordStartingOffsets(buffered, polled, signal);
-        active = [];
+        await retryPosition(() => this.#recordStartingOffsets(buffered, polled, signal));
         if (bufferedRevision !== this.#assignmentRevision) {
-          operation = 'rewind';
-          active = polled;
-          await this.#rewindBatch(buffered.concat(polled));
+          await discardBuffered(polled);
           clearProgressWatch();
-          buffered = [];
-          bufferedBytes = 0;
-          bufferedSince = 0;
-          bufferedRevision = this.#assignmentRevision;
           continue;
         }
+        active = [];
         if (polled.length > 0) {
           this.#recordsRead += BigInt(polled.length);
           this.#emitMetric('records_read', polled.length);
@@ -765,25 +800,23 @@ export class TableflowMaterializer {
         }
         active = batchRecords;
         const recordsWrittenBefore = this.#recordsWritten;
+        // A failed refresh can already have updated local offsets. Compare every
+        // retry and schema change against the checkpoint used to fetch this batch.
+        const batchCheckpoint: BatchCheckpoint = {
+          offsets: new Map(this.#sourceOffsets),
+          reset: this.#sourceOffsetsReset,
+          hasTable: this.#tableSchema !== undefined,
+        };
         let materialized = false;
         for (;;) {
           try {
-            const discardBuffered = async (): Promise<void> => {
-              operation = 'rewind';
-              await this.#rewindBatch(batchRecords.concat(buffered));
-              buffered = [];
-              bufferedBytes = 0;
-              bufferedSince = 0;
-              bufferedRevision = this.#assignmentRevision;
-            };
             operation = 'materialize';
             if (
               !materialized &&
               (bufferedRevision !== this.#assignmentRevision ||
-                !(await this.#materialize(batchRecords, signal, bufferedRevision)))
+                !(await this.#materialize(batchRecords, batchCheckpoint, signal, bufferedRevision)))
             ) {
-              await discardBuffered();
-              retryAttempt = 0;
+              await discardBuffered(batchRecords);
               clearProgressWatch();
               break;
             }
@@ -791,7 +824,7 @@ export class TableflowMaterializer {
             // The batch is in the table from here on, so it is reported as committed even
             // when a rebalance leaves its Kafka offsets to the next owner.
             if (bufferedRevision !== this.#assignmentRevision) {
-              await discardBuffered();
+              await discardBuffered(batchRecords);
             } else {
               try {
                 operation = 'commit';
@@ -802,7 +835,7 @@ export class TableflowMaterializer {
                 // contains this batch, so restore positions before polling again.
                 await this.#waitForRetry(cause, retryAttempt++, signal);
                 this.#restoreAllOnRewind = true;
-                await discardBuffered();
+                await discardBuffered(batchRecords);
               }
             }
             this.#lastError = undefined;
@@ -952,19 +985,21 @@ export class TableflowMaterializer {
     }
   }
 
-  /** Whether a refresh found a table checkpoint that every assigned partition must seek to again. */
-  #checkpointReplaced(previousOffsets: ReadonlyMap<string, SourceOffset>, previouslyReset: boolean): boolean {
+  #batchNeedsRewind(start: BatchCheckpoint, records: readonly KafkaConsumerRecord[]): boolean {
+    // A newly created table also has an empty snapshot. Preserve the configured
+    // Kafka starting positions when no table existed at the start of the batch.
     const replaced =
-      previouslyReset !== this.#sourceOffsetsReset ||
-      (!this.#sourceOffsetsReset &&
-        [...previousOffsets].some(([key, offset]) => {
-          const active = this.#sourceOffsets.get(key);
-          return !active || active.nextOffset < offset.nextOffset;
-        }));
-    if (!replaced || !this.#consumer) return false;
+      start.hasTable &&
+      (start.reset !== this.#sourceOffsetsReset ||
+        (!this.#sourceOffsetsReset &&
+          [...start.offsets].some(([key, offset]) => {
+            const active = this.#sourceOffsets.get(key);
+            return !active || active.nextOffset < offset.nextOffset;
+          })));
+    if (!replaced) return checkpointAdvancedIntoBatch(start.offsets, this.#sourceOffsets, records);
     // Leaving the reset state means another worker made the first commit. Anything else
     // is a restored or emptied table, which no longer matches where this worker started.
-    if (!previouslyReset) this.#startingOffsets.clear();
+    if (!start.reset) this.#startingOffsets.clear();
     this.#restoreAllOnRewind = true;
     return true;
   }
@@ -988,6 +1023,7 @@ export class TableflowMaterializer {
     const consumer = this.#consumer;
     const reader = consumer as (KafkaConsumer & PositionReader) | undefined;
     if (!consumer || typeof reader?.position !== 'function') return;
+    let first: Map<string, bigint> | undefined;
     for (const partition of consumer.assignment) {
       const key = offsetKey(partition.topic, partition.partition);
       if (this.#sourceOffsets.has(key) || this.#startingOffsets.has(key)) continue;
@@ -996,19 +1032,16 @@ export class TableflowMaterializer {
       try {
         start = await reader.position(partition, signal ? { signal } : {});
       } catch (cause) {
-        if (isAbortFailure(cause, signal)) throw cause;
-        // The next poll reports a lasting consumer failure and retries this lookup.
-        return;
+        // A rebalance may remove this partition during position(). The caller
+        // discards the old assignment's batch before any write.
+        if (revision !== this.#assignmentRevision && !isAbortFailure(cause, signal)) return;
+        throw cause;
       }
       if (revision !== this.#assignmentRevision) return;
-      // The position is already past records that have been polled but not written.
-      for (const records of [buffered, polled]) {
-        for (const record of records) {
-          if (offsetKey(record.topic, record.partition) === key && record.offset < start) {
-            start = record.offset;
-          }
-        }
-      }
+      // position() is already past polled records. Scan them once across all partitions.
+      first ??= firstSourceOffsets(buffered, polled);
+      const earliest = first.get(key);
+      if (earliest !== undefined && earliest < start) start = earliest;
       this.#startingOffsets.set(key, start);
     }
   }
@@ -1301,6 +1334,7 @@ export class TableflowMaterializer {
 
   async #materialize(
     records: readonly KafkaConsumerRecord[],
+    batchCheckpoint: BatchCheckpoint,
     signal?: AbortSignal,
     assignmentRevision = this.#assignmentRevision,
   ): Promise<boolean> {
@@ -1309,9 +1343,7 @@ export class TableflowMaterializer {
     if (this.#delta && this.#tableSchema) {
       deltaSnapshot = await this.#delta.load(signal);
       if (deltaSnapshot) {
-        const previousOffsets = new Map(this.#sourceOffsets);
         this.#assertSourceTopic(deltaSnapshot.sourceOffsets.values());
-        const previouslyReset = this.#sourceOffsetsReset;
         this.#tableSchema = deltaSnapshot.schema;
         this.#sourceOffsets = new Map(deltaSnapshot.sourceOffsets);
         this.#hasSourceCheckpoint =
@@ -1320,21 +1352,11 @@ export class TableflowMaterializer {
           deltaSnapshot.sourceOffsets.size > 0 ||
           deltaSnapshot.sourceOffsetsReset;
         this.#sourceOffsetsReset = deltaSnapshot.sourceOffsetsReset;
-        if (this.#checkpointReplaced(previousOffsets, previouslyReset)) return false;
-        if (checkpointAdvancedIntoBatch(previousOffsets, this.#sourceOffsets, records)) {
-          return false;
-        }
       }
     } else if (this.#table) {
-      const previousOffsets = new Map(this.#sourceOffsets);
-      const previouslyReset = this.#sourceOffsetsReset;
       await this.#refreshIcebergCheckpoint(signal);
-      if (this.#checkpointReplaced(previousOffsets, previouslyReset)) return false;
-      if (checkpointAdvancedIntoBatch(previousOffsets, this.#sourceOffsets, records)) {
-        return false;
-      }
     }
-    const batchStartOffsets = new Map(this.#sourceOffsets);
+    if (this.#batchNeedsRewind(batchCheckpoint, records)) return false;
     const staleRecord = records.find((record) => {
       const checkpoint = this.#sourceOffsets.get(offsetKey(record.topic, record.partition));
       return checkpoint !== undefined && record.offset < checkpoint.nextOffset;
@@ -1354,11 +1376,6 @@ export class TableflowMaterializer {
         `Kafka returned offset ${staleRecord.offset} for ${staleRecord.topic} partition ${staleRecord.partition}, before the table checkpoint ${checkpoint.nextOffset}`,
       );
     }
-    const pending = records.filter((record) => {
-      const checkpoint = this.#sourceOffsets.get(offsetKey(record.topic, record.partition));
-      return !checkpoint || record.offset >= checkpoint.nextOffset;
-    });
-    if (pending.length === 0) return true;
 
     const latestSchemas = new Map<string, LatestSchemaResponse>();
     const subjectVersions = new Map<string, number[]>();
@@ -1399,7 +1416,7 @@ export class TableflowMaterializer {
       return rowForTable(row, this.#tableSchema!);
     };
 
-    for (const record of pending) {
+    for (const record of records) {
       signal?.throwIfAborted();
       if (record.value === null) {
         if (mode === 'APPEND') {
@@ -1518,10 +1535,8 @@ export class TableflowMaterializer {
       }
     }
 
+    if (this.#batchNeedsRewind(batchCheckpoint, records)) return false;
     if (assignmentRevision !== this.#assignmentRevision) return false;
-    if (checkpointAdvancedIntoBatch(batchStartOffsets, this.#sourceOffsets, pending)) {
-      return false;
-    }
 
     // Gate every write, including empty checkpoints and the first group-only
     // commit. A later table retry can redeliver with the same Kafka key.
@@ -1551,7 +1566,7 @@ export class TableflowMaterializer {
     }
 
     const hasTable = this.#delta ? this.#tableSchema !== undefined : this.#table !== undefined;
-    const checkpoint = this.#checkpointAfter(pending, hasTable);
+    const checkpoint = this.#checkpointAfter(records, hasTable);
     if (mode === 'APPEND') {
       if (appendRows.length === 0) {
         await this.#commitCheckpointOnly(checkpoint, deltaSnapshot, signal);
@@ -1707,6 +1722,10 @@ export class TableflowMaterializer {
       }
       this.#hasSourceCheckpoint = true;
       this.#sourceOffsetsReset = false;
+    } else {
+      // A tombstone or rejected record can advance Kafka before a table exists.
+      // The first schema load replaces local offsets with the table's empty map.
+      for (const [key, offset] of checkpoint) this.#startingOffsets.set(key, offset.nextOffset);
     }
     this.#sourceOffsets = new Map(checkpoint);
   }
@@ -1939,23 +1958,16 @@ export class TableflowMaterializer {
     await this.#ensureSourceTopicMarker(signal);
   }
 
-  async #rewindBatch(records: readonly KafkaConsumerRecord[]): Promise<void> {
+  async #rewindBatch(firstOffsets: ReadonlyMap<string, bigint>): Promise<void> {
     if (!this.#consumer) return;
-    const restoreAll = this.#restoreAllOnRewind;
-    this.#restoreAllOnRewind = false;
-    const firstOffsets = new Map<string, bigint>();
-    for (const record of records) {
-      const key = offsetKey(record.topic, record.partition);
-      const previous = firstOffsets.get(key);
-      if (previous === undefined || record.offset < previous) firstOffsets.set(key, record.offset);
-    }
     for (const partition of this.#consumer.assignment) {
       const key = offsetKey(partition.topic, partition.partition);
       const first = firstOffsets.get(key);
-      if (first === undefined && !restoreAll) continue;
+      if (first === undefined && !this.#restoreAllOnRewind) continue;
       const offset = this.#resumeOffset(key) ?? first;
       if (offset !== undefined) await this.#consumer.seek(partition, offset);
     }
+    this.#restoreAllOnRewind = false;
   }
 }
 

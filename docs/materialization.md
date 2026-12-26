@@ -145,9 +145,13 @@ On each consumer assignment, Tableflow seeks every partition to its active
 table checkpoint before fetching records. The active Iceberg snapshot or Delta
 version remains the source of truth after a rollback or restart. Each commit
 also saves the starting offset of the worker's assigned partitions that have
-no records yet, so an idle partition resumes where it began. This uses
-`kafka-platform` 0.3 or later. If the installed Kafka client does not expose
-partition positions, or a worker stops before its first commit, a partition
+no records yet, so an idle partition resumes where it began. If a tombstone
+or rejected record advances Kafka before the first data row, Tableflow carries
+that progress into the first table checkpoint. Reading idle positions uses
+`kafka-platform` 0.3 or later. When the client exposes partition positions,
+Tableflow retries temporary lookup failures before writing the batch. A
+permanent lookup error stops the worker without advancing either checkpoint.
+With older clients, or if a worker stops before its first commit, a partition
 without a saved checkpoint starts at the earliest available offset. Delta RESTORE
 uses the offsets saved with its target version. When a restored version has no
 source checkpoint, Tableflow reports the version so the offsets can be
@@ -166,6 +170,11 @@ the configured cluster; later cluster changes are detected before materializing
 more records.
 Restoring either format to an empty Tableflow snapshot resumes the assigned
 partitions from the beginning of their available history.
+If a checkpoint moves backward during a retry or a schema change, Tableflow
+discards buffered records and seeks every assigned partition again, including
+idle partitions. A transient seek failure retries the rewind before the next
+poll or write.
+
 An empty output table with no saved checkpoint also starts from available
 history. Set `table.allowUncheckpointedExistingTable` to initialize an existing
 table from the configured Kafka group position when it has no saved Tableflow
