@@ -1,5 +1,7 @@
 # Tableflow features
 
+[Quick start](README.md#install-and-start) · [tableflow](README.md)
+
 ## Read Kafka records
 
 - Describe raw JSON values with an inline schema or infer a schema from samples.

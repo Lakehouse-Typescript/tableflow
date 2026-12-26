@@ -1,16 +1,12 @@
-# Tableflow
+# Tableflow — Kafka to Apache Iceberg and Delta Lake
+
+Turn Kafka topics into Iceberg or Delta Lake tables and manage Confluent Tableflow from TypeScript. Use inline JSON schemas or Confluent Schema Registry for Avro, JSON Schema, and Protobuf. The package includes a client for the Tableflow Cloud API.
 
 [![CI](https://github.com/Lakehouse-Typescript/tableflow/actions/workflows/ci.yml/badge.svg)](https://github.com/Lakehouse-Typescript/tableflow/actions/workflows/ci.yml)
 
-Node.js 22.15.0+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
-
-Tableflow reads records from Kafka and writes them to Iceberg or Delta tables.
-It supports inline JSON schemas and Confluent Schema Registry for Avro, JSON
-Schema, and Protobuf data. The package also includes a client for the Confluent
-Tableflow Cloud API.
+Node.js 22.15.0+ · [`tableflow` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
 [Quick start](#install-and-start) · [Features](https://github.com/Lakehouse-Typescript/tableflow/blob/main/FEATURES.md) · [Guides](#guides) · [Development](#development) · [License](LICENSE)
-
 
 ## Contents
 
