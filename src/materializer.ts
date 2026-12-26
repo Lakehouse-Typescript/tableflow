@@ -52,11 +52,11 @@ function estimatedRecordBytes(record: KafkaConsumerRecord): number {
   return 1024 + payload * 4;
 }
 
-function batchRecordCount(
+function batchPrefix(
   records: readonly KafkaConsumerRecord[],
   maxRecords: number,
   maxBytes: number,
-): number {
+): { count: number; bytes: number } {
   let bytes = 0;
   let count = 0;
   for (const record of records) {
@@ -65,7 +65,7 @@ function batchRecordCount(
     bytes += next;
     count++;
   }
-  return count;
+  return { count, bytes };
 }
 
 // kafka-platform gained position() in 0.3; earlier supported releases omit it.
@@ -703,8 +703,18 @@ export class TableflowMaterializer {
           pollWaitElapsed || (batchConfig !== undefined && Date.now() - bufferedSince >= maxWaitMs);
         if (batchConfig && buffered.length < maxRecords && bufferedBytes < maxBytes && !batchExpired)
           continue;
-        const batchRecords = buffered.splice(0, batchRecordCount(buffered, maxRecords, maxBytes));
-        for (const record of batchRecords) bufferedBytes -= estimatedRecordBytes(record);
+        // The common case fits in one commit. Hand off the buffer without copying
+        // its records or walking all of their headers again to estimate the size.
+        let batchRecords: KafkaConsumerRecord[];
+        if (buffered.length <= maxRecords && bufferedBytes <= maxBytes) {
+          batchRecords = buffered;
+          buffered = [];
+          bufferedBytes = 0;
+        } else {
+          const { count, bytes } = batchPrefix(buffered, maxRecords, maxBytes);
+          batchRecords = buffered.splice(0, count);
+          bufferedBytes -= bytes;
+        }
         const recordsWrittenBefore = this.#recordsWritten;
         let materialized = false;
         for (;;) {

@@ -45,9 +45,10 @@ let stack;
 try {
   stack = await startLocalStack();
   const first = Math.floor((count * 2) / 3);
-  const batchSize = Number(process.env.TABLEFLOW_BATCH_SIZE ?? 500);
+  const batchSize = Number(process.env.TABLEFLOW_BATCH_SIZE ?? 2_000);
   assert.ok(Number.isSafeInteger(batchSize) && batchSize > 0, 'TABLEFLOW_BATCH_SIZE must be positive');
   stack.config.table.batch.maxRecords = batchSize;
+  if (args.includes('--upsert')) stack.config.table.writeMode = 'UPSERT';
   const started = performance.now();
   console.error('Producing the first batch of orders');
   await stack.sendOrders(0, first);
@@ -73,6 +74,8 @@ try {
   console.log(
     JSON.stringify(
       {
+        writeMode: stack.config.table.writeMode,
+        batchSize,
         initial: initial.toJSON(),
         resumed: resumed.toJSON(),
         verified,

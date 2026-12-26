@@ -4095,3 +4095,22 @@ test('exposes transient startup failures in status until recovery', async (t) =>
   assert.strictEqual(retryStatus.lastErrorCause, failure);
   assert.equal(materializer.status.lastError, undefined);
 });
+
+test('splits a poll by bytes and commits the remaining buffer exactly once', async (t) => {
+  const controller = new AbortController();
+  const rows = [0n, 1n, 2n].map((offset) => record({ offset }));
+  const bytes = rows.reduce((sum, row) => sum + 1024 + 4 * ((row.key?.length ?? 0) + row.value.length), 0);
+  const kafka = installKafka(t, { controller, batches: [rows], abortAfterCommits: 2 });
+  installRegistry(t);
+  const materializer = new TableflowMaterializer(
+    baseConfig(memoryFileIO().io, {
+      table: { namespace: ['kafka'], format: 'DELTA', batch: { maxBytes: bytes - 1, maxWaitMs: 0 } },
+    }),
+  );
+  await materializer.run({ signal: controller.signal });
+  assert.deepEqual(
+    kafka.commits.map((offsets) => offsets[0].offset),
+    [2n, 3n],
+  );
+  assert.equal(materializer.status.recordsWritten, 3n);
+});

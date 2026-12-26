@@ -13,6 +13,17 @@ amounts. Amounts are integer cents. The output includes commit counts, data
 files, elapsed time, and peak memory for the Node process hosting Kafka and
 Tableflow.
 
+The example uses APPEND with up to 2,000 records per commit. To measure the
+cost of merging new keys, add `--upsert`. Compare both modes with the same
+record count and batch size. Check the snapshot count as well as elapsed time.
+Small batches cause more catalog commits. Larger batches may increase memory
+use and the time before a record is visible.
+
+```sh
+TABLEFLOW_BATCH_SIZE=2000 npm run example:iceberg -- --records 6000 --typescript-reader-only
+TABLEFLOW_BATCH_SIZE=2000 npm run example:iceberg -- --records 6000 --typescript-reader-only --upsert
+```
+
 For a larger run, use `TABLEFLOW_BATCH_SIZE=10000 npm run example:iceberg -- --records 100000`.
 The example reports production and materialization times separately. Use
 `--typescript-reader-only` to run with the TypeScript reader alone. Set
