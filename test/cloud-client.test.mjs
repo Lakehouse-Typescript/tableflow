@@ -72,6 +72,16 @@ test('validates credentials and API base URLs', () => {
   assert.doesNotThrow(() => new TableflowCloudClient({ apiKey: 'key', apiSecret: 'secret' }));
 });
 
+test('an unserializable request never starts a timeout or reaches the transport', async (t) => {
+  const { client, requests } = createClient(() => jsonResponse(topic));
+  const timer = t.mock.method(globalThis, 'setTimeout');
+  const cyclic = { ...topic };
+  cyclic.self = cyclic;
+  await assert.rejects(client.createTopic(cyclic), TypeError);
+  assert.equal(timer.mock.callCount(), 0);
+  assert.equal(requests.length, 0);
+});
+
 test('lists regions with filters and follows pagination links', async () => {
   const { client, requests } = createClient(
     (url, _init, count) => {

@@ -815,6 +815,8 @@ export class SourceSchemas {
           signal,
         );
         loadedSchemas.set(schemaKey, referenced);
+        // Aliases share the same dependencies. Queue each version's children once.
+        for (const child of referenced.references ?? []) queued.push(child);
       }
       if (referenced.schemaType !== 'JSON') {
         throw new TableflowError(
@@ -842,7 +844,6 @@ export class SourceSchemas {
         );
       }
       result.push({ name: reference.name, schema: parsed as JsonSchemaReference['schema'] });
-      queued.push(...(referenced.references ?? []));
     }
     return result;
   }

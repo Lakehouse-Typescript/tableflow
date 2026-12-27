@@ -24,6 +24,10 @@ Use Node.js 22.15 or later:
 npm install tableflow
 ```
 
+To try a complete round trip with temporary services, follow
+[Run the local pipeline](#run-the-local-pipeline). For existing services,
+use the configuration below.
+
 Create `tableflow.json` with your Kafka, Schema Registry, and Iceberg catalog
 settings:
 
@@ -146,8 +150,10 @@ const topics = await client.listAllTopics({
 ```
 
 The client follows pagination links for `listAllRegions`, `listAllTopics`, and
-`listAllCatalogIntegrations`. See the [Cloud API guide](docs/cloud-api.md) for
-all methods, request cancellation, and error details.
+`listAllCatalogIntegrations`, collecting every page into one array. For a
+preview, call `listTopics` with the same scope and `pageSize: 20` and read
+`page.data` from the returned page. See the [Cloud API guide](docs/cloud-api.md)
+for request cancellation, filters, and error details.
 
 ## Guides
 

@@ -484,7 +484,7 @@ export class TableflowCloudClient {
       }
       const page = await loadPage(nextPageUrl);
       pageCount += 1;
-      data.push(...page.data);
+      for (const item of page.data) data.push(item);
       nextPageUrl = getNextPageUrl(page.metadata.next, this.#baseUrl, endpointPath);
       if (nextPageUrl === undefined) return data;
       preserveListFilters(nextPageUrl, filters);
@@ -506,17 +506,17 @@ export class TableflowCloudClient {
     const headers = new Headers(this.#headers);
     headers.set('authorization', this.#authorization);
     headers.set('accept', 'application/json');
-    const controller = new AbortController();
-    const timer = setTimeout(
-      () => controller.abort(new DOMException('Request timed out', 'TimeoutError')),
-      this.#timeoutMs,
-    );
-    const signal = request.signal ? AbortSignal.any([request.signal, controller.signal]) : controller.signal;
-    const init: RequestInit = { method: request.method, headers, signal };
+    const init: RequestInit = { method: request.method, headers };
     if (request.body !== undefined) {
       headers.set('content-type', 'application/json');
       init.body = JSON.stringify(request.body);
     }
+    const controller = new AbortController();
+    init.signal = request.signal ? AbortSignal.any([request.signal, controller.signal]) : controller.signal;
+    const timer = setTimeout(
+      () => controller.abort(new DOMException('Request timed out', 'TimeoutError')),
+      this.#timeoutMs,
+    );
     let response: Response;
     let responseText: string;
     try {
