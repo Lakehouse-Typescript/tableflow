@@ -639,3 +639,45 @@ test('split UTF-8 remains intact in a streamed page', async () => {
   assert.deepEqual(await client.listRegions(), page);
   assert.equal(body.locked, false);
 });
+
+test('pagination snapshots its scope, signal and continuation before yielding control', async () => {
+  const scope = { environment: 'e', kafkaCluster: 'k', tableFormats: ['DELTA'], pageSize: 5 };
+  const options = { signal: new AbortController().signal };
+  const { client, requests } = createClient((_url, _init, count) =>
+    jsonResponse({ data: [], metadata: count === 1 ? { next: '?page_token=two' } : {} }),
+  );
+  const pages = client.topicPages(scope, options);
+  scope.environment = 'changed';
+  scope.pageSize = 9;
+  scope.tableFormats.push('ICEBERG');
+  options.signal = AbortSignal.abort();
+  const { value } = await pages.next();
+  delete value.metadata.next;
+  assert.equal((await pages.next()).done, false);
+  assert.equal((await pages.next()).done, true);
+  assert.equal(requests[0].url.searchParams.get('page_size'), '5');
+  for (const { url } of requests) {
+    assert.equal(url.searchParams.get('environment'), 'e');
+    assert.deepEqual(url.searchParams.getAll('spec.table_formats'), ['DELTA']);
+  }
+});
+
+test('pagination detects a reordered link back to the first page before refetching', async () => {
+  const { client, requests } = createClient(() =>
+    jsonResponse({ data: [], metadata: { next: '?page_size=5&cloud=AWS#alias' } }),
+  );
+  await assert.rejects(client.listAllRegions({ cloud: 'AWS', pageSize: 5 }), /repeated pagination link/u);
+  assert.equal(requests.length, 1);
+});
+
+test('the caller’s reason takes priority when cancellation coincides with a page limit', async () => {
+  const { client } = createClient(() => jsonResponse({ data: [], metadata: { next: '?page_token=2' } }), {
+    maxPages: 1,
+  });
+  const controller = new AbortController();
+  const pages = client.regionPages({}, { signal: controller.signal });
+  await pages.next();
+  const reason = new Error('stopped at one');
+  controller.abort(reason);
+  await assert.rejects(pages.next(), (error) => error === reason);
+});

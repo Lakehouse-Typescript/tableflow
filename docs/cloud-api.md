@@ -46,14 +46,28 @@ const scope = {
 const topics = await client.listAllTopics({ ...scope, tableFormats: ['ICEBERG'] });
 ```
 
-Use `listTopics` and `listRegions` to fetch one page at a time. Use their
-`listAll...` versions to follow pagination links and collect every result.
-The list methods accept `pageSize`; single-page requests also accept
-`pageToken`. For a list-all request, `pageSize` sets the first page size and
-the client follows each API-supplied next link. Pass `{ signal }` as the final
-argument to cancel a request or list operation.
-List-all methods retain the original filters on each page and report a next
-link that changes them.
+Use `listTopics`, `listRegions`, or `listCatalogIntegrations` for one page.
+Each accepts `pageSize` and an optional `pageToken`. The `listAll...` methods
+follow pagination links and collect every result.
+
+Use `topicPages`, `regionPages`, or `catalogIntegrationPages` to process one
+page at a time. The first request starts when the loop starts. Each iteration
+fetches one page, so a `break` stops at the current page.
+
+```ts
+const signal = AbortSignal.timeout(15_000);
+for await (const page of client.topicPages({ ...scope, pageSize: 20 }, { signal })) {
+  const topic = page.data.find((item) => item.spec.display_name === 'orders');
+  if (topic) {
+    console.log(topic.spec.display_name);
+    break;
+  }
+}
+```
+
+Both forms of automatic pagination use `pageSize` for the first request,
+retain the original filters, and honor `maxPages`. Pass `{ signal }` as the
+final argument to cancel a request or a sequence of pages.
 
 ## Manage resources
 

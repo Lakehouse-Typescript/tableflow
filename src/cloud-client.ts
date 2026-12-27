@@ -332,9 +332,9 @@ export class TableflowCloudClient {
     params: Omit<TableflowRegionListParams, 'pageToken'> = {},
     options: TableflowRequestOptions = {},
   ): AsyncGenerator<TableflowResourceList<TableflowRegion>> {
-    return this.#pages<TableflowRegion>(`${API_PREFIX}/regions`, regionFilters(params), (nextPageUrl) =>
-      nextPageUrl === undefined ? this.listRegions(params, options) : this.#listPage(nextPageUrl, options),
-    );
+    return this.#pages<TableflowRegion>(`${API_PREFIX}/regions`, regionFilters(params), params.pageSize, {
+      ...options,
+    });
   }
 
   async listTopics(
@@ -360,8 +360,8 @@ export class TableflowCloudClient {
     return this.#pages<TableflowTopic>(
       `${API_PREFIX}/tableflow-topics`,
       topicFilters(params),
-      (nextPageUrl) =>
-        nextPageUrl === undefined ? this.listTopics(params, options) : this.#listPage(nextPageUrl, options),
+      params.pageSize,
+      { ...options },
     );
   }
 
@@ -422,10 +422,8 @@ export class TableflowCloudClient {
     return this.#pages<TableflowCatalogIntegration>(
       `${API_PREFIX}/catalog-integrations`,
       requiredScopeQuery(params.environment, params.kafkaCluster),
-      (nextPageUrl) =>
-        nextPageUrl === undefined
-          ? this.listCatalogIntegrations(params, options)
-          : this.#listPage(nextPageUrl, options),
+      params.pageSize,
+      { ...options },
     );
   }
 
@@ -495,26 +493,34 @@ export class TableflowCloudClient {
   async *#pages<T>(
     endpointPath: string,
     filters: URLSearchParams,
-    loadPage: (nextPageUrl?: URL) => Promise<TableflowResourceList<T>>,
+    pageSize: number | undefined,
+    options: TableflowRequestOptions,
   ): AsyncGenerator<TableflowResourceList<T>> {
-    const seenLinks = new Set<string>();
-    let nextPageUrl: URL | undefined;
-    let pageCount = 0;
-
+    const first = new URLSearchParams(filters);
+    if (pageSize !== undefined) appendPagination(first, { pageSize });
+    const endpoint = apiUrl(this.#baseUrl, endpointPath);
+    let url = new URL(endpoint);
+    url.search = first.toString();
+    const seen = new Set<string>();
     for (;;) {
-      if (pageCount >= this.#maxPages) {
+      options.signal?.throwIfAborted();
+      // Compare request identities while preserving the server's query order on the wire.
+      const query = new URLSearchParams(url.searchParams);
+      query.sort();
+      const key = query.toString();
+      if (seen.has(key)) throw new Error('Confluent Tableflow API returned a repeated pagination link.');
+      if (seen.size >= this.#maxPages) {
         throw new Error(`Confluent Tableflow API pagination exceeded the ${this.#maxPages}-page limit.`);
       }
-      const page = await loadPage(nextPageUrl);
-      pageCount += 1;
+      seen.add(key);
+      const page = await this.#listPage<T>(url, options);
+      const next = page.metadata.next;
       yield page;
-      nextPageUrl = getNextPageUrl(page.metadata.next, this.#baseUrl, endpointPath);
-      if (nextPageUrl === undefined) return;
-      preserveListFilters(nextPageUrl, filters);
-      if (seenLinks.has(nextPageUrl.href)) {
-        throw new Error('Confluent Tableflow API returned a repeated pagination link.');
-      }
-      seenLinks.add(nextPageUrl.href);
+      options.signal?.throwIfAborted();
+      const following = getNextPageUrl(next, endpoint);
+      if (following === undefined) return;
+      preserveListFilters(following, filters);
+      url = following;
     }
   }
 
@@ -523,10 +529,7 @@ export class TableflowCloudClient {
     request: { method: string; body?: unknown; signal?: AbortSignal },
   ): Promise<T> {
     request.signal?.throwIfAborted();
-    const url =
-      path instanceof URL
-        ? new URL(path.href)
-        : new URL(`${this.#baseUrl.toString().replace(/\/$/, '')}${path}`);
+    const url = path instanceof URL ? new URL(path.href) : apiUrl(this.#baseUrl, path);
     const headers = new Headers(this.#headers);
     headers.set('authorization', this.#authorization);
     headers.set('accept', 'application/json');
@@ -649,15 +652,14 @@ function queryString(query: URLSearchParams): string {
   return value ? `?${value}` : '';
 }
 
-function getNextPageUrl(
-  next: string | null | undefined,
-  baseUrl: URL,
-  endpointPath: string,
-): URL | undefined {
+function apiUrl(baseUrl: URL, path: string): URL {
+  return new URL(`${baseUrl.toString().replace(/\/$/u, '')}${path}`);
+}
+
+function getNextPageUrl(next: string | null | undefined, endpointUrl: URL): URL | undefined {
   if (next === null || next === undefined || next === '') return undefined;
-  const endpointUrl = new URL(`${baseUrl.toString().replace(/\/$/u, '')}${endpointPath}`);
   const url = new URL(next, endpointUrl);
-  if (url.origin !== baseUrl.origin || url.username || url.password) {
+  if (url.origin !== endpointUrl.origin || url.username || url.password) {
     throw new Error('Confluent Tableflow API next link must use the configured API origin.');
   }
   if (url.pathname !== endpointUrl.pathname) {
