@@ -39,8 +39,8 @@ Protobuf field number changes.
 
 ## APPEND and UPSERT
 
-`APPEND` writes each non-tombstone record as a new row. A Kafka tombstone has a
-null value and does not add a row.
+`APPEND` writes a new row for each record with a value. It skips Kafka
+tombstones, which carry a null value.
 
 `UPSERT` keeps the latest value for each Kafka topic, partition, and key. It
 requires a Kafka key. A tombstone removes the row for that key and partition.
@@ -144,18 +144,18 @@ created before Tableflow recorded the cluster ID.
 On each consumer assignment, Tableflow seeks every partition to its active
 table checkpoint before fetching records. The active Iceberg snapshot or Delta
 version remains the source of truth after a rollback or restart. Each commit
-also saves the starting offset of the worker's assigned partitions that have
-no records yet, so an idle partition resumes where it began. If a tombstone
+also saves the starting offsets of assigned partitions still waiting for
+their first record, so an idle partition resumes where it began. If a tombstone
 or rejected record advances Kafka before the first data row, Tableflow carries
 that progress into the first table checkpoint. Reading idle positions uses
 `kafka-platform` 0.3 or later. When the client exposes partition positions,
 Tableflow retries temporary lookup failures before writing the batch. A
-permanent lookup error stops the worker without advancing either checkpoint.
+permanent lookup error stops the worker and preserves both checkpoints.
 With older clients, or if a worker stops before its first commit, a partition
 without a saved checkpoint starts at the earliest available offset. Delta RESTORE
-uses the offsets saved with its target version. When a restored version has no
-source checkpoint, Tableflow reports the version so the offsets can be
-recovered before processing continues.
+uses the offsets saved with its target version. When the source checkpoint is
+missing, Tableflow reports the restored version so you can recover the offsets
+before processing continues.
 Use `RESTORE TO VERSION AS OF` for automatic Delta checkpoint recovery.
 Timestamp restores also need a target version in the Delta commit history.
 
@@ -175,11 +175,11 @@ discards buffered records and seeks every assigned partition again, including
 idle partitions. A transient seek failure retries the rewind before the next
 poll or write.
 
-An empty output table with no saved checkpoint also starts from available
-history. Set `table.allowUncheckpointedExistingTable` to initialize an existing
-table from the configured Kafka group position when it has no saved Tableflow
-checkpoint. After the first commit establishes a checkpoint, you can turn this
-option off to require checkpoint recovery on future starts.
+An empty output table starts from available history before its first checkpoint.
+To initialize an existing table from the configured Kafka group position,
+set `table.allowUncheckpointedExistingTable` when the Tableflow checkpoint is
+missing. After the first commit establishes a checkpoint, turn this option off
+to require checkpoint recovery on future starts.
 
 `TableflowMaterializer.status` reports `starting`, `running`, `stopped`, or
 `failed`, plus record counts, tombstone counts, the output table, the latest
@@ -201,11 +201,11 @@ The event and status include a `stall` snapshot with the pending operation, retr
 attempt, local assignment revision and pending record count. For each pending
 partition, `nextOffset` is one past the highest pending offset and `checkpoint`
 is the known table resume offset, when available. Both use decimal strings.
-These observations require no broker requests. The table checkpoint can
+These observations use local state. The table checkpoint can
 advance before Kafka commits and before a `committed` callback arrives.
 The status exposes `stalledSince` until the next successful commit, which
 emits a `resumed` event. Set `stallTimeoutMs` to adjust the interval or use
-zero to disable reporting. Idle topics do not trigger the warning.
+zero to disable reporting. Warnings apply only to pending work.
 
 Status counters and offsets are `bigint` values in the TypeScript API.
 `JSON.stringify(materializer.status)` and `materializer.status.toJSON()` return

@@ -548,3 +548,94 @@ test('all cloud listings validate page size before sending', async () => {
   }
   assert.equal(requests.length, 6);
 });
+
+test('page iterators fetch on demand, preserve scope and stop after a break', async () => {
+  const scope = { environment: 'env-1', kafkaCluster: 'lkc-1' };
+  for (const kind of ['regionPages', 'topicPages', 'catalogIntegrationPages']) {
+    const { client, requests } = createClient((_url, _init, count) =>
+      jsonResponse({ metadata: { next: '?page_token=' + count }, data: [{ id: count }] }),
+    );
+    const pages = client[kind](kind === 'regionPages' ? { cloud: 'AWS' } : scope);
+    assert.equal(requests.length, 0);
+    for await (const page of pages) {
+      assert.deepEqual(page.data, [{ id: requests.length }]);
+      if (requests.length === 2) break;
+    }
+    assert.equal(requests.length, 2);
+    const query = requests[1].url.searchParams;
+    assert.equal(query.get('page_token'), '1');
+    if (kind === 'regionPages') assert.equal(query.get('cloud'), 'AWS');
+    else {
+      assert.equal(query.get('environment'), scope.environment);
+      assert.equal(query.get('spec.kafka_cluster'), scope.kafkaCluster);
+    }
+    assert.equal((await pages.next()).done, true);
+  }
+});
+
+test('aborting between pages prevents another request even when the transport ignores the signal', async () => {
+  const { client, requests } = createClient(() =>
+    jsonResponse({ metadata: { next: '?page_token=n' }, data: [] }),
+  );
+  const controller = new AbortController();
+  const pages = client.regionPages({}, { signal: controller.signal });
+  assert.equal((await pages.next()).done, false);
+  const reason = new Error('enough pages');
+  controller.abort(reason);
+  await assert.rejects(pages.next(), (error) => error === reason);
+  await assert.rejects(client.listAllRegions({}, { signal: controller.signal }), (error) => error === reason);
+  assert.equal(requests.length, 1);
+});
+
+test('a late transport response is discarded after cancellation', async () => {
+  const controller = new AbortController();
+  const reason = new Error('stopped');
+  const pending = Promise.withResolvers();
+  const discarded = Promise.withResolvers();
+  const { client } = createClient(() => pending.promise);
+  const request = client.listRegions({}, { signal: controller.signal });
+  controller.abort(reason);
+  await assert.rejects(request, (error) => error === reason);
+  pending.resolve(new Response(new ReadableStream({ cancel: () => discarded.resolve() })));
+  await discarded.promise;
+});
+
+test('a stalled response releases its reader even when transport cancellation hangs', async () => {
+  const controller = new AbortController();
+  const reason = new Error('enough');
+  const reading = Promise.withResolvers();
+  let cancelled;
+  const body = new ReadableStream(
+    {
+      pull() {
+        reading.resolve();
+      },
+      cancel(error) {
+        cancelled = error;
+        return new Promise(() => {});
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  const { client } = createClient(() => new Response(body));
+  const pending = client.listRegions({}, { signal: controller.signal });
+  await reading.promise;
+  controller.abort(reason);
+  await assert.rejects(pending, (error) => error === reason);
+  assert.equal(cancelled, reason);
+  assert.equal(body.locked, false);
+});
+
+test('split UTF-8 remains intact in a streamed page', async () => {
+  const page = { metadata: {}, data: [{ id: 'Zürich 東京' }] };
+  const body = new ReadableStream({
+    start(controller) {
+      for (const byte of new TextEncoder().encode(JSON.stringify(page)))
+        controller.enqueue(Uint8Array.of(byte));
+      controller.close();
+    },
+  });
+  const { client } = createClient(() => new Response(body));
+  assert.deepEqual(await client.listRegions(), page);
+  assert.equal(body.locked, false);
+});

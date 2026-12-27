@@ -26,17 +26,67 @@ export function isPermanentConnectionFailure(cause: unknown): boolean {
   return false;
 }
 
+function discard(response: Response): void {
+  void response.body?.cancel().catch(() => undefined);
+}
+
+/** Custom transports may settle after the request deadline, or ignore cancellation entirely. */
+async function fetchResponse(fetcher: typeof fetch, url: URL, init: RequestInit): Promise<Response> {
+  const { signal } = init;
+  if (!signal) return fetcher(url, init);
+  signal.throwIfAborted();
+  const pending = fetcher(url, init);
+  let abort: () => void;
+  const stopped = new Promise<never>((_resolve, reject) => {
+    abort = () => reject(signal.reason);
+    if (signal.aborted) abort();
+    else signal.addEventListener('abort', abort, { once: true });
+  });
+  try {
+    const response = await Promise.race([pending, stopped]);
+    signal.throwIfAborted();
+    return response;
+  } finally {
+    signal.removeEventListener('abort', abort!);
+    if (signal.aborted) void pending.then(discard, () => undefined);
+  }
+}
+
+/** Release the reader on shutdown even for a custom body that never closes. */
+export async function readResponseText(response: Response, signal: AbortSignal): Promise<string> {
+  if (!response.body) return '';
+  const reader = response.body.getReader();
+  const abort = () => {
+    void reader.cancel(signal.reason).catch(() => undefined);
+  };
+  signal.addEventListener('abort', abort, { once: true });
+  try {
+    if (signal.aborted) abort();
+    const decoder = new TextDecoder();
+    let text = '';
+    for (;;) {
+      const { done, value } = await reader.read();
+      signal.throwIfAborted();
+      if (done) return text + decoder.decode();
+      text += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    signal.removeEventListener('abort', abort);
+    reader.releaseLock();
+  }
+}
+
 /** Follow redirects only within the configured origin, including requests with custom credentials. */
 export async function fetchSameOrigin(fetcher: typeof fetch, url: URL, init: RequestInit): Promise<Response> {
   const origin = url.origin;
   let current = url;
   let request = { ...init, redirect: 'manual' as const };
   for (let redirects = 0; ; redirects += 1) {
-    const response = await fetcher(current, request);
+    const response = await fetchResponse(fetcher, current, request);
     if (![301, 302, 303, 307, 308].includes(response.status)) return response;
     const location = response.headers.get('location');
     if (!location) return response;
-    await response.body?.cancel();
+    discard(response);
     let next: URL;
     try {
       next = new URL(location, current);

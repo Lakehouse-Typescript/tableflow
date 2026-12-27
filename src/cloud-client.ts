@@ -1,7 +1,7 @@
 import { TableflowApiError } from './error-definitions.js';
 export { TableflowApiError } from './error-definitions.js';
 import { Buffer } from 'node:buffer';
-import { fetchSameOrigin, MAX_TIMER_MS, resourceSegment } from './http.js';
+import { fetchSameOrigin, MAX_TIMER_MS, readResponseText, resourceSegment } from './http.js';
 
 const DEFAULT_BASE_URL = 'https://api.confluent.cloud';
 const API_PREFIX = '/tableflow/v1';
@@ -325,7 +325,14 @@ export class TableflowCloudClient {
     params: Omit<TableflowRegionListParams, 'pageToken'> = {},
     options: TableflowRequestOptions = {},
   ): Promise<TableflowRegion[]> {
-    return this.#listAll(`${API_PREFIX}/regions`, regionFilters(params), (nextPageUrl) =>
+    return collectPages(this.regionPages(params, options));
+  }
+
+  regionPages(
+    params: Omit<TableflowRegionListParams, 'pageToken'> = {},
+    options: TableflowRequestOptions = {},
+  ): AsyncGenerator<TableflowResourceList<TableflowRegion>> {
+    return this.#pages<TableflowRegion>(`${API_PREFIX}/regions`, regionFilters(params), (nextPageUrl) =>
       nextPageUrl === undefined ? this.listRegions(params, options) : this.#listPage(nextPageUrl, options),
     );
   }
@@ -343,8 +350,18 @@ export class TableflowCloudClient {
     params: Omit<TableflowTopicListParams, 'pageToken'>,
     options: TableflowRequestOptions = {},
   ): Promise<TableflowTopic[]> {
-    return this.#listAll(`${API_PREFIX}/tableflow-topics`, topicFilters(params), (nextPageUrl) =>
-      nextPageUrl === undefined ? this.listTopics(params, options) : this.#listPage(nextPageUrl, options),
+    return collectPages(this.topicPages(params, options));
+  }
+
+  topicPages(
+    params: Omit<TableflowTopicListParams, 'pageToken'>,
+    options: TableflowRequestOptions = {},
+  ): AsyncGenerator<TableflowResourceList<TableflowTopic>> {
+    return this.#pages<TableflowTopic>(
+      `${API_PREFIX}/tableflow-topics`,
+      topicFilters(params),
+      (nextPageUrl) =>
+        nextPageUrl === undefined ? this.listTopics(params, options) : this.#listPage(nextPageUrl, options),
     );
   }
 
@@ -395,7 +412,14 @@ export class TableflowCloudClient {
     params: Omit<TableflowCatalogIntegrationListParams, 'pageToken'>,
     options: TableflowRequestOptions = {},
   ): Promise<TableflowCatalogIntegration[]> {
-    return this.#listAll(
+    return collectPages(this.catalogIntegrationPages(params, options));
+  }
+
+  catalogIntegrationPages(
+    params: Omit<TableflowCatalogIntegrationListParams, 'pageToken'>,
+    options: TableflowRequestOptions = {},
+  ): AsyncGenerator<TableflowResourceList<TableflowCatalogIntegration>> {
+    return this.#pages<TableflowCatalogIntegration>(
       `${API_PREFIX}/catalog-integrations`,
       requiredScopeQuery(params.environment, params.kafkaCluster),
       (nextPageUrl) =>
@@ -468,12 +492,11 @@ export class TableflowCloudClient {
     return page;
   }
 
-  async #listAll<T>(
+  async *#pages<T>(
     endpointPath: string,
     filters: URLSearchParams,
     loadPage: (nextPageUrl?: URL) => Promise<TableflowResourceList<T>>,
-  ): Promise<T[]> {
-    const data: T[] = [];
+  ): AsyncGenerator<TableflowResourceList<T>> {
     const seenLinks = new Set<string>();
     let nextPageUrl: URL | undefined;
     let pageCount = 0;
@@ -484,9 +507,9 @@ export class TableflowCloudClient {
       }
       const page = await loadPage(nextPageUrl);
       pageCount += 1;
-      for (const item of page.data) data.push(item);
+      yield page;
       nextPageUrl = getNextPageUrl(page.metadata.next, this.#baseUrl, endpointPath);
-      if (nextPageUrl === undefined) return data;
+      if (nextPageUrl === undefined) return;
       preserveListFilters(nextPageUrl, filters);
       if (seenLinks.has(nextPageUrl.href)) {
         throw new Error('Confluent Tableflow API returned a repeated pagination link.');
@@ -499,6 +522,7 @@ export class TableflowCloudClient {
     path: string | URL,
     request: { method: string; body?: unknown; signal?: AbortSignal },
   ): Promise<T> {
+    request.signal?.throwIfAborted();
     const url =
       path instanceof URL
         ? new URL(path.href)
@@ -522,7 +546,7 @@ export class TableflowCloudClient {
     try {
       response = await fetchSameOrigin(this.#fetch, url, init);
       if (response.status === 204 && request.method === 'DELETE') return undefined as T;
-      responseText = await response.text();
+      responseText = await readResponseText(response, init.signal);
     } catch (cause) {
       if (controller.signal.aborted && !request.signal?.aborted) {
         throw new Error(
@@ -554,6 +578,14 @@ export class TableflowCloudClient {
     }
     return payload as T;
   }
+}
+
+async function collectPages<T>(pages: AsyncIterable<TableflowResourceList<T>>): Promise<T[]> {
+  const data: T[] = [];
+  for await (const page of pages) {
+    for (const item of page.data) data.push(item);
+  }
+  return data;
 }
 
 function regionFilters(params: TableflowRegionListParams): URLSearchParams {

@@ -6,15 +6,9 @@ Turn Kafka topics into Iceberg or Delta Lake tables and manage Confluent Tablefl
 
 Node.js 22.15.0+ · [`tableflow` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
-[Quick start](#install-and-start) · [Features](https://github.com/Lakehouse-Typescript/tableflow/blob/main/FEATURES.md) · [Guides](#guides) · [Development](#development) · [License](LICENSE)
-
-## Contents
-
-- [Install and start](#install-and-start)
-- [Use the TypeScript API](#use-the-typescript-api)
-- [Run the local pipeline](#run-the-local-pipeline)
-- [Manage Tableflow Cloud](#manage-tableflow-cloud)
-- [Guides](#guides)
+[Quick start](#install-and-start) · [Local pipeline](#run-the-local-pipeline) ·
+[TypeScript API](#use-the-typescript-api) · [Tableflow Cloud](#manage-tableflow-cloud) ·
+[Features](https://github.com/Lakehouse-Typescript/tableflow/blob/main/FEATURES.md) · [Guides](#guides) · [Development](#development) · [License](LICENSE)
 
 ## Install and start
 
@@ -24,9 +18,9 @@ Use Node.js 22.15 or later:
 npm install tableflow
 ```
 
-To try a complete round trip with temporary services, follow
-[Run the local pipeline](#run-the-local-pipeline). For existing services,
-use the configuration below.
+For a first run with temporary services, follow the
+[local pipeline](#run-the-local-pipeline). If you already run Kafka, Schema
+Registry and an Iceberg REST catalog, use the configuration below.
 
 Create `tableflow.json` with your Kafka, Schema Registry, and Iceberg catalog
 settings:
@@ -128,15 +122,23 @@ you.
 
 ## Run the local pipeline
 
-From a checkout, install dependencies with `npm ci`, then run
-`npm run example:iceberg`. The example starts Kafka and an Iceberg catalog,
-produces orders across three partitions, resumes from the table checkpoint,
-and checks the result with TypeScript and PyIceberg. It uses temporary storage
-and cleans up the services on exit.
+Use Node.js 22.15 or later, npm, OpenSSL, and Python 3 with `venv`. From a
+checkout, run the following commands with network access for the temporary
+catalog and PyIceberg installations.
 
-The example requires Node.js 22.15 or later, npm, OpenSSL, and Python 3 with
-`venv`. It installs the catalog and PyIceberg in temporary environments.
-See the [pipeline guide](docs/pipeline-example.md) for larger runs and options.
+```sh
+npm ci
+npm run example:iceberg
+```
+
+The example starts Kafka and an Iceberg catalog, writes 1,000 orders across
+three partitions, then resumes from the table checkpoint for another 500.
+Both TypeScript and PyIceberg verify **1,500 orders**, their Kafka offsets,
+and the total amount in cents. The example cleans up its services and
+temporary storage on exit.
+
+See the [pipeline guide](docs/pipeline-example.md) to reuse a local catalog
+installation, compare append and upsert performance, or change the batch size.
 
 ## Manage Tableflow Cloud
 
@@ -158,10 +160,19 @@ const topics = await client.listAllTopics({
 });
 ```
 
-The client follows pagination links for `listAllRegions`, `listAllTopics`, and
-`listAllCatalogIntegrations`, collecting every page into one array. For a
-preview, call `listTopics` with the same scope and `pageSize: 20` and read
-`page.data` from the returned page. See the [Cloud API guide](docs/cloud-api.md)
+Use `regionPages`, `topicPages`, or `catalogIntegrationPages` to read one page
+at a time. A loop can stop after any page, keeping memory use proportional
+to the page size.
+
+```ts
+for await (const page of client.topicPages({ environment: 'env-1', kafkaCluster: 'lkc-1' })) {
+  console.log(page.data.length);
+  if (page.data.length > 0) break;
+}
+```
+
+Use `listAllRegions`, `listAllTopics`, and `listAllCatalogIntegrations` to collect
+all pages into one array. See the [Cloud API guide](docs/cloud-api.md)
 for request cancellation, filters, and error details.
 
 ## Guides
