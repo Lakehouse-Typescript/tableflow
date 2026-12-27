@@ -95,3 +95,17 @@ function parseRetryAfter(value: string | null): number | undefined {
   if (!Number.isFinite(retryAt)) return undefined;
   return Math.ceil(Math.max(0, retryAt - Date.now()) / 1_000);
 }
+
+/** Match TableflowError and optionally narrow its code. */
+export function isTableflowError<Value extends TableflowError['code']>(
+  error: unknown,
+  code: Value,
+  ...others: Value[]
+): error is TableflowError & { readonly code: Value };
+export function isTableflowError(error: unknown, ...codes: TableflowError['code'][]): error is TableflowError;
+export function isTableflowError(
+  error: unknown,
+  ...codes: TableflowError['code'][]
+): error is TableflowError {
+  return error instanceof TableflowError && (codes.length === 0 || codes.includes(error.code));
+}

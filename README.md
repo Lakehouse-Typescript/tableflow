@@ -187,6 +187,13 @@ Use `await using` with `TableflowMaterializer` to call `close()` on scope exit.
 Keep the materializer in scope across batches. Leaving the scope waits for its normal
 shutdown sequence.
 
+## Narrow caught errors
+
+Import `isTableflowError` from `tableflow` or `tableflow/errors`.
+`isTableflowError(error, 'SCHEMA_UNSUPPORTED')` narrows `error.code` to
+`'SCHEMA_UNSUPPORTED'`. Pass several values to match any of them, or just
+`error` to match the class.
+
 ## Development
 
 Run the standard checks with `npm test`, `npm run lint`, and
