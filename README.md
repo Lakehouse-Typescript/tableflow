@@ -108,11 +108,20 @@ const config: TableflowMaterializerConfig = {
 const materializer = new TableflowMaterializer(config);
 const controller = new AbortController();
 
-await materializer.run({ signal: controller.signal });
-console.log(materializer.status);
+const stop = () => controller.abort();
+process.once('SIGINT', stop);
+process.once('SIGTERM', stop);
+try {
+  await materializer.run({ signal: controller.signal });
+} finally {
+  process.off('SIGINT', stop);
+  process.off('SIGTERM', stop);
+  console.log(materializer.status);
+}
 ```
 
-Call `controller.abort()` to stop the worker. The `status` property reports
+Press Ctrl+C to stop the worker and print its final status. To restart in
+the same process, create a new materializer and controller. The `status` property reports
 its state, source topic, output table, record counts, tombstone counts, and the
 time of the last committed batch. The CLI handles `SIGINT` and `SIGTERM` for
 you.
