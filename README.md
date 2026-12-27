@@ -180,6 +180,13 @@ Use `import { TableflowCloudClient, TableflowApiError } from 'tableflow/cloud'`
 for cloud operations and their request and response types. Use `TableflowMaterializer`
 from `tableflow` for local materialization and progress reporting.
 
+## Resource cleanup
+
+Use `await using` with `TableflowMaterializer` to call `close()` on scope exit.
+
+Keep the materializer in scope across batches. Leaving the scope waits for its normal
+shutdown sequence.
+
 ## Development
 
 Run the standard checks with `npm test`, `npm run lint`, and
