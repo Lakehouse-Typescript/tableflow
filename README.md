@@ -225,5 +225,16 @@ ICEBERG_CATALOG_CLI="$catalog_dir/node_modules/iceberg-catalog/dist/cli.js" \
   npm run test:integration:kafka
 ```
 
+### Check schema cache eviction
+
+Refresh an existing schema, then fill the cache. The fixtures check that the
+least recently used entry is evicted and its next lookup reloads it from the
+source.
+
+```sh
+npm run build
+node --test test/source-schemas-cache.test.mjs
+```
+
 [lh-pkg]: https://www.npmjs.com/package/tableflow
 [lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs
