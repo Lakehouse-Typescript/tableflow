@@ -8,10 +8,9 @@ import { TableflowError } from './errors.js';
 import {
   MERGE_FILE_ROWS,
   MERGE_BUCKET_TAG,
-  mergeBucket,
   mergeStats,
-  statsProveNoMergeMatch,
-  type DeltaMergeTarget,
+  fileMergeBucket,
+  DeltaMergeTargets,
 } from './delta-merge.js';
 import {
   checkpointActions,
@@ -1443,47 +1442,51 @@ export class DeltaTableWriter {
             'Delta append-only tables do not accept UPSERT writes',
           );
         }
-        const targetIdentities = new Set<string>();
-        const targets: DeltaMergeTarget[] = [];
-        for (const row of tombstones.concat(rows)) {
-          const identity = this.#mergeIdentity(row, mergeColumns);
-          if (targetIdentities.has(identity)) continue;
-          targetIdentities.add(identity);
-          const key = row[mergeColumns[0]] as string;
-          targets.push({
-            partition: row[mergeColumns[1]] as number,
-            key,
-            bucket: mergeBucket(key),
-          });
-        }
-        const touchedFiles = snapshot.activeFiles.filter(
-          (file) => !statsProveNoMergeMatch(file, targets, mergeColumns[1], mergeColumns[0]),
-        );
+        const targets = new DeltaMergeTargets(mergeColumns);
+        for (const row of tombstones) targets.add(row);
+        const rowBuckets = new Uint8Array(rows.length);
+        for (let i = 0; i < rows.length; i++) rowBuckets[i] = targets.add(rows[i]!);
         const actions: Record<string, unknown>[] = [];
         const stagedPaths: string[] = [];
-        const stage = async (
-          input: AsyncIterable<Record<string, unknown>> | Iterable<Record<string, unknown>>,
-        ) => {
-          const buffers = new Map<number, Record<string, unknown>[]>();
-          const write = (bucket: number, buffer: Record<string, unknown>[]) =>
-            this.#writeDataFile(buffer, snapshot.schema, signal, mergeColumns, bucket);
-          const staged = (file: { fullPath: string; add: DeltaAddFile }) => {
-            stagedPaths.push(file.fullPath);
-            actions.push({ add: file.add });
-          };
-          for await (const row of input) {
-            const key = row[mergeColumns[0]];
-            if (key !== null && key !== undefined && typeof key !== 'string') {
-              throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta UPSERT row has an invalid Kafka key');
+        const buffers = new Map<number, Record<string, unknown>[]>();
+        const write = (bucket: number, buffer: Record<string, unknown>[]) =>
+          this.#writeDataFile(buffer, snapshot.schema, signal, mergeColumns, bucket);
+        const staged = (file: { fullPath: string; add: DeltaAddFile }) => {
+          stagedPaths.push(file.fullPath);
+          actions.push({ add: file.add });
+        };
+        const bufferRow = (row: Record<string, unknown>, bucket: number): Promise<void> | undefined => {
+          let buffer = buffers.get(bucket);
+          if (!buffer) buffers.set(bucket, (buffer = []));
+          buffer.push(row);
+          if (buffer.length < MERGE_FILE_ROWS) return;
+          buffers.set(bucket, []);
+          return write(bucket, buffer).then(staged);
+        };
+        try {
+          for (const file of snapshot.activeFiles) {
+            const bucket = fileMergeBucket(file);
+            if (targets.canSkip(bucket, file.stats)) continue;
+            for await (const row of this.#readCurrentRows(snapshot, file, signal)) {
+              const retained = targets.retainedBucket(row, bucket);
+              if (retained === undefined) continue;
+              const flush = bufferRow(row, retained);
+              if (flush) await flush;
             }
-            const bucket = mergeBucket(typeof key === 'string' ? key : null);
-            let buffer = buffers.get(bucket);
-            if (!buffer) buffers.set(bucket, (buffer = []));
-            buffer.push(row);
-            if (buffer.length >= MERGE_FILE_ROWS) {
-              staged(await write(bucket, buffer));
-              buffers.set(bucket, []);
-            }
+            actions.push({
+              remove: {
+                path: file.path,
+                deletionTimestamp: Date.now(),
+                dataChange: true,
+                extendedFileMetadata: true,
+                partitionValues: file.partitionValues,
+                size: file.size,
+              },
+            });
+          }
+          for (let i = 0; i < rows.length; i++) {
+            const flush = bufferRow(rows[i]!, rowBuckets[i]!);
+            if (flush) await flush;
           }
           // These buckets are independent. Wait for the entire group even on error so
           // cleanup sees every successful upload and the log keeps its original order.
@@ -1497,28 +1500,6 @@ export class DeltaTableWriter {
             const failure = results.find((result) => result.status === 'rejected');
             if (failure) throw failure.reason;
           }
-        };
-        try {
-          async function* retainedRows(this: DeltaTableWriter) {
-            for (const file of touchedFiles) {
-              for await (const row of this.#readCurrentRows(snapshot, file, signal)) {
-                const identity = this.#existingMergeIdentity(row, mergeColumns);
-                if (identity === undefined || !targetIdentities.has(identity)) yield row;
-              }
-              actions.push({
-                remove: {
-                  path: file.path,
-                  deletionTimestamp: Date.now(),
-                  dataChange: true,
-                  extendedFileMetadata: true,
-                  partitionValues: file.partitionValues,
-                  size: file.size,
-                },
-              });
-            }
-            yield* rows;
-          }
-          await stage(retainedRows.call(this));
           return { actions, stagedPaths };
         } catch (cause) {
           for (const path of stagedPaths) await this.#fileIO.delete(path).catch(() => {});
@@ -2302,32 +2283,6 @@ export class DeltaTableWriter {
     } catch (cause) {
       throw logError(`Could not read active Delta data file '${file.path}' for UPSERT`, cause);
     }
-  }
-
-  #mergeIdentity(row: Record<string, unknown>, columns: readonly [string, string]): string {
-    const key = row[columns[0]];
-    const partition = row[columns[1]];
-    if (typeof key !== 'string' || typeof partition !== 'number' || !Number.isSafeInteger(partition)) {
-      throw new TableflowError(
-        'KAFKA_RECORD_INVALID',
-        'Delta UPSERT row has no raw key and partition identity',
-      );
-    }
-    return `${partition}\u0000${key}`;
-  }
-
-  #existingMergeIdentity(
-    row: Record<string, unknown>,
-    columns: readonly [string, string],
-  ): string | undefined {
-    if (row[columns[0]] === null || row[columns[0]] === undefined) {
-      const partition = row[columns[1]];
-      if (typeof partition !== 'number' || !Number.isSafeInteger(partition)) {
-        throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta UPSERT row has no Kafka partition identity');
-      }
-      return undefined;
-    }
-    return this.#mergeIdentity(row, columns);
   }
 
   async #cleanStagedFilesAfterConflict(

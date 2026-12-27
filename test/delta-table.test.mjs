@@ -430,6 +430,48 @@ test('merges Delta upserts, applies tombstones, and replaces active files', asyn
   ]);
 });
 
+test('Delta UPSERT checks file statistics only against keys in the same bucket', async () => {
+  const reads = [];
+  const { io } = memoryFileIO({
+    onRead(path) {
+      if (path.endsWith('.parquet')) reads.push(path);
+    },
+  });
+  const writer = writerFor(io);
+  await writer.ensureSchema(schema);
+  // In the v1 layout a and h share bucket 10. Key b is in bucket 30 but lies inside [a, h].
+  const columns = ['cflt_key', 'partition'];
+  const original = ['a', 'h', 'b'].map((cflt_key) => ({ cflt_key, partition: 0, value: 'old' }));
+  const first = await writer.upsert(original, [], columns, checkpoint(3));
+  const kept = first.activeFiles.find((file) => file.tags['tableflow.merge.bucket.v1'] === '10');
+  const removed = first.activeFiles.find((file) => file.tags['tableflow.merge.bucket.v1'] === '30');
+  const insert = { cflt_key: 'a', partition: 1, value: 'new' };
+  const offsets = new Map([...checkpoint(4), ...checkpoint(1, 'orders', 1)]);
+  await writer.upsert([insert], [{ cflt_key: 'b', partition: 0 }], columns, offsets);
+  assert.deepEqual(reads, [`${location}/${removed.path}`]);
+  const restarted = await writerFor(io).load();
+  assert.deepEqual(restarted.sourceOffsets, offsets);
+  assert.ok(restarted.activeFiles.some((file) => file.path === kept.path));
+  assert.deepEqual(await activeRows(io, restarted), [original[0], original[1], insert]);
+});
+
+test('Delta UPSERT reassigns retained keys when the bucket tag is invalid', async () => {
+  const { io, files } = memoryFileIO();
+  const writer = writerFor(io);
+  await writer.ensureSchema(schema);
+  const rows = ['a', 'b', 'h'].map((cflt_key) => ({ cflt_key, partition: 0, value: 'old' }));
+  await writer.append(rows, checkpoint(3));
+  rewriteCommit(files, 1, (action) => {
+    if (action.add) action.add.tags = { 'tableflow.merge.bucket.v1': '33' };
+  });
+  const snapshot = await writerFor(io).upsert([], [rows[2]], ['cflt_key', 'partition'], checkpoint(4));
+  assert.deepEqual(
+    snapshot.activeFiles.map((file) => file.tags['tableflow.merge.bucket.v1']),
+    ['10', '30'],
+  );
+  assert.deepEqual(await activeRows(io, snapshot), rows.slice(0, 2));
+});
+
 test('uses merge statistics to skip unrelated files and reads encoded URI paths', async () => {
   const untouched = memoryFileIO();
   const firstWriter = writerFor(untouched.io);
