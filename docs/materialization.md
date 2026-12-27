@@ -47,10 +47,13 @@ requires a Kafka key. A tombstone removes the row for that key and partition.
 When a batch contains several updates for the same key, Tableflow applies the
 latest record in that batch. Iceberg applies batch updates and tombstones in one
 table commit. Delta groups UPSERT output into bounded files by a stable key
-bucket. It uses bucket tags and file statistics to select files for updates,
-and streams matching files through the rewrite. Existing files are grouped as
-they are rewritten. Batch size and key distribution determine how many files
-a commit rewrites.
+bucket. It uses bucket tags and file statistics to select files for updates.
+For files with a v1 bucket tag and up to 10,000 rows, a scan can avoid
+rewriting the file when no key and partition match. Delta keeps full files
+in place and packs smaller files with incoming rows for the same bucket.
+Unmatched tombstones can therefore advance the Kafka checkpoint without
+rewriting those files. Legacy files without a valid tag and files larger
+than 10,000 rows still stream through the rewrite when selected.
 
 For Iceberg UPSERT, set `table.icebergMergeOnRead` to `true` to use
 merge-on-read on format version 2 or later. New tables use version 2 and

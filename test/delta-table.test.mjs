@@ -455,6 +455,86 @@ test('Delta UPSERT checks file statistics only against keys in the same bucket',
   assert.deepEqual(await activeRows(io, restarted), [original[0], original[1], insert]);
 });
 
+test('Delta UPSERT checkpoints missing tombstones without replacing unchanged bucket files', async () => {
+  const writes = [];
+  const { io, files } = memoryFileIO({
+    onWrite(path) {
+      if (path.endsWith('.parquet')) writes.push(path);
+    },
+  });
+  const writer = writerFor(io);
+  await writer.ensureSchema(schema);
+  const columns = ['cflt_key', 'partition'];
+  // The keys share a bucket. Both columns overlap the target, but the pair does not.
+  const rows = [
+    { cflt_key: 'a', partition: 0, value: 'first' },
+    { cflt_key: 'h', partition: 1, value: 'last' },
+  ];
+  const first = await writer.upsert(
+    rows,
+    [],
+    columns,
+    new Map([...checkpoint(1), ...checkpoint(1, 'orders', 1)]),
+  );
+  writes.length = 0;
+  const offsets = new Map([...checkpoint(2), ...checkpoint(1, 'orders', 1)]);
+  await writer.upsert([], [{ cflt_key: 'h', partition: 0 }], columns, offsets);
+  assert.deepEqual(writes, []);
+  assert.doesNotMatch(new TextDecoder().decode(files.get(logPath(2))), /"(add|remove)":/u);
+  const restarted = await writerFor(io).load();
+  assert.deepEqual(restarted.sourceOffsets, offsets);
+  assert.deepEqual(restarted.activeFiles, first.activeFiles);
+  assert.deepEqual(await activeRows(io, restarted), rows);
+});
+
+test('Delta UPSERT packs new rows into small candidate files and preserves rows before late matches', async () => {
+  const { io } = memoryFileIO();
+  const writer = writerFor(io);
+  await writer.ensureSchema(schema);
+  const columns = ['cflt_key', 'partition'];
+  const row = (partition, value) => ({ cflt_key: 'a', partition, value });
+  const first = row(0, 'first');
+  const last = row(2, 'last');
+  const middle = row(1, 'middle');
+  await writer.upsert([first, last], [], columns, checkpoint(1));
+  const packed = await writer.upsert([middle], [], columns, checkpoint(2));
+  assert.equal(packed.activeFiles.length, 1);
+  assert.deepEqual(await activeRows(io, packed), [first, last, middle]);
+  const replacement = row(2, 'updated');
+  const updated = await writer.upsert([replacement], [middle], columns, checkpoint(3));
+  assert.deepEqual(await activeRows(io, updated), [first, replacement]);
+});
+
+test('Delta UPSERT keeps a full bucket file when an insert falls inside its statistics', async () => {
+  const { io } = memoryFileIO();
+  const writer = writerFor(io);
+  await writer.ensureSchema(schema);
+  const columns = ['cflt_key', 'partition'];
+  const rows = Array.from({ length: 10_000 }, (_, i) => ({ cflt_key: 'a', partition: i * 2, value: 'old' }));
+  const first = await writer.upsert(rows, [], columns, checkpoint(1));
+  const insert = { cflt_key: 'a', partition: 1, value: 'new' };
+  const next = await writer.upsert([insert], [], columns, checkpoint(2));
+  assert.equal(next.activeFiles.length, 2);
+  assert.ok(next.activeFiles.some((file) => file.path === first.activeFiles[0].path));
+  assert.deepEqual(await activeRows(io, next), [...rows, insert]);
+});
+
+test('Delta UPSERT applies a tombstone after the 10,000-row buffer fills', async () => {
+  const { io, files } = memoryFileIO();
+  const writer = writerFor(io);
+  await writer.ensureSchema(schema);
+  // APPEND can create a single oversized file. Give it the v1 bucket for key a.
+  const rows = Array.from({ length: 10_001 }, (_, partition) => ({ cflt_key: 'a', partition, value: 'old' }));
+  await writer.append(rows, checkpoint(1));
+  rewriteCommit(files, 1, (action) => {
+    if (action.add) action.add.tags = { 'tableflow.merge.bucket.v1': '10' };
+  });
+  const last = rows.pop();
+  const next = await writerFor(io).upsert([], [last], ['cflt_key', 'partition'], checkpoint(2));
+  assert.equal(next.activeFiles.length, 1);
+  assert.deepEqual(await activeRows(io, next), rows);
+});
+
 test('Delta UPSERT reassigns retained keys when the bucket tag is invalid', async () => {
   const { io, files } = memoryFileIO();
   const writer = writerFor(io);

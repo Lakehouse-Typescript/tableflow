@@ -1446,6 +1446,7 @@ export class DeltaTableWriter {
         for (const row of tombstones) targets.add(row);
         const rowBuckets = new Uint8Array(rows.length);
         for (let i = 0; i < rows.length; i++) rowBuckets[i] = targets.add(rows[i]!);
+        const incomingBuckets = new Set(rowBuckets);
         const actions: Record<string, unknown>[] = [];
         const stagedPaths: string[] = [];
         const buffers = new Map<number, Record<string, unknown>[]>();
@@ -1463,15 +1464,39 @@ export class DeltaTableWriter {
           buffers.set(bucket, []);
           return write(bucket, buffer).then(staged);
         };
+        const bufferPrefix = async (prefix: Record<string, unknown>[], bucket: number) => {
+          for (const row of prefix) {
+            const flush = bufferRow(row, bucket);
+            if (flush) await flush;
+          }
+          prefix.length = 0;
+        };
         try {
           for (const file of snapshot.activeFiles) {
             const bucket = fileMergeBucket(file);
             if (targets.canSkip(bucket, file.stats)) continue;
+            // Statistics only identify candidates. Hold at most one tagged file's
+            // prefix until a match or an oversized file requires a streaming rewrite.
+            let pendingBucket = bucket;
+            const prefix: Record<string, unknown>[] = [];
             for await (const row of this.#readCurrentRows(snapshot, file, signal)) {
               const retained = targets.retainedBucket(row, bucket);
+              if (pendingBucket !== undefined) {
+                if (retained === pendingBucket && prefix.length < MERGE_FILE_ROWS) {
+                  prefix.push(row);
+                  continue;
+                }
+                await bufferPrefix(prefix, pendingBucket);
+                pendingBucket = undefined;
+              }
               if (retained === undefined) continue;
               const flush = bufferRow(row, retained);
               if (flush) await flush;
+            }
+            if (pendingBucket !== undefined) {
+              // Keep packing small files with incoming rows in the same bucket.
+              if (prefix.length === MERGE_FILE_ROWS || !incomingBuckets.has(pendingBucket)) continue;
+              await bufferPrefix(prefix, pendingBucket);
             }
             actions.push({
               remove: {
