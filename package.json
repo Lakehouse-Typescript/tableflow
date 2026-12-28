@@ -69,6 +69,7 @@
     "prepack": "npm run build -- --sourceMap false --declarationMap false --inlineSources false",
     "test": "npm run build && npm run typecheck && node --test \"test/**/*.test.mjs\"",
     "test:integration:kafka": "npm run build && node --test test/kafka-materialization.integration.mjs",
+    "test:integration:debezium": "npm run build && node --test test/debezium-avro.integration.mjs",
     "test:integration:recovery": "npm run build && node --test test/iceberg-recovery.integration.mjs",
     "example:iceberg": "npm run build && node examples/iceberg-pipeline.mjs",
     "coverage": "npm run build && node --test --experimental-test-coverage \"--test-coverage-include=dist/*.js\" \"test/**/*.test.mjs\"",

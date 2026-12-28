@@ -137,6 +137,7 @@ enables the local adapter for development.
 | `table.namespace` | Yes | — | Iceberg namespace used for the table. |
 | `table.name` | No | Kafka topic name | Iceberg table name. |
 | `table.format` | No | `ICEBERG` | Selects Iceberg or Delta output. |
+| `table.valueEnvelope` | No | Plain row | Use [`DEBEZIUM`](materialization.md#debezium-json) with `UPSERT` and an inline JSON after schema or a [registered Avro envelope](postgres-iceberg.md). |
 | `table.writeMode` | No | `APPEND` | Selects append or keyed upsert writes. |
 | `table.icebergMergeOnRead` | No | `false` | Enables Iceberg merge-on-read for UPSERT and sets the table's `write.merge.mode` property. |
 | `table.recordFailureStrategy` | No | `FAIL` | Stop on invalid records (`FAIL`), skip them (`SKIP`), or save them in Kafka before continuing (`DEAD_LETTER`). |

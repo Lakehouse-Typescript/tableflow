@@ -109,6 +109,15 @@ export function parseLosslessJson(text: string, options: LosslessJsonOptions = {
   return parsed;
 }
 
+export function decodeJsonPayload(input: Uint8Array): unknown {
+  try {
+    return parseLosslessJson(decodeUtf8(input), { preserveNumberLexemes: true });
+  } catch (cause) {
+    if (cause instanceof TableflowError) throw cause;
+    throw new TableflowError('KAFKA_RECORD_INVALID', 'Kafka value is not valid JSON', { cause });
+  }
+}
+
 export function decodeConfluentJson(
   input: Uint8Array,
   schemaText: string,
@@ -131,7 +140,7 @@ export function decodeConfluentJson(
   const validate = options.validate ?? compileJsonSchemaValidator(schema as Record<string, unknown>);
   try {
     const payload = framed ? decodeConfluentFrame(input).payload : input;
-    const value = parseLosslessJson(decodeUtf8(payload), { preserveNumberLexemes: true });
+    const value = decodeJsonPayload(payload);
     validate(value);
     return {
       schema: schema as Record<string, unknown>,

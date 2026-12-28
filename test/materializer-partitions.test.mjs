@@ -7,6 +7,7 @@ import { DeltaTableWriter } from '../dist/delta-table.js';
 import { TableflowMaterializer } from '../dist/materializer.js';
 import { icebergSchemaForSources } from '../dist/schema-mapping.js';
 import { metadataNames } from '../dist/table-schema.js';
+import { change, registry } from './support/debezium-avro.mjs';
 import { installPartitionedKafka } from './support/partitioned-kafka.mjs';
 import { mockCatalogConnect } from './support/transactional-catalog.mjs';
 
@@ -831,3 +832,152 @@ test('stopping while waiting for Kafka leaves the batch uncommitted', async (t) 
   assert.equal(worker.status.recordsSkipped, 0n);
   assert.equal(kafka.commits.length, 0);
 });
+
+for (const format of ['DELTA', 'ICEBERG']) {
+  for (const avro of [true, false])
+    test(
+      format +
+        (avro ? ' registered Avro' : ' inline JSON') +
+        ' applies Debezium images, resumes after lost acknowledgement and handles deletes with or without tombstones',
+      async (t) => {
+        const fileIO = memoryFileIO();
+        const settings = format === 'DELTA' ? config(fileIO) : icebergConfig();
+        Object.assign(settings.table, {
+          writeMode: 'UPSERT',
+          valueEnvelope: 'DEBEZIUM',
+          batch: { maxWaitMs: 0 },
+        });
+        const key = (id, value) => () => ({
+          key: Buffer.from(id),
+          value: value === null ? null : Buffer.from(value),
+        });
+        const logs = new Map([
+          [
+            0,
+            [
+              key('a', '{"op":"r","after":{"id":1}}'),
+              key('a', '{"op":"u","before":{"id":1},"after":{"id":2}}'),
+            ],
+          ],
+          [
+            1,
+            [
+              key('b', '{"schema":{},"payload":{"op":"c","after":{"id":3}}}'),
+              key('c', '{"op":"c","after":{"id":4}}'),
+            ],
+          ],
+        ]);
+        if (avro) {
+          delete settings.sourceSchemas;
+          settings.schemaRegistry = registry(1);
+          settings.wireFormat = { key: 'CONFLUENT', value: 'CONFLUENT' };
+          logs.set(0, [change('a', 'r', 1)]);
+          logs.set(1, [change('b', 'c', 3)]);
+        }
+        const { LocalTable } = await import('iceberg-typescript/table');
+        const { mkdtemp, rm } = await import('node:fs/promises');
+        const { tmpdir } = await import('node:os');
+        const { join } = await import('node:path');
+        const root = await mkdtemp(join(tmpdir(), 'tableflow-cdc-'));
+        t.after(() => rm(root, { recursive: true, force: true }));
+        let created = false;
+        const catalog = {
+          namespaceExists: async () => true,
+          tableExists: async () => created,
+          createTable: async (_, schema) => {
+            const local = await LocalTable.create(root, schema);
+            created = true;
+            return local;
+          },
+          loadTable: async () => LocalTable.open(root),
+          async transaction(_, work) {
+            const tx = {
+              table: await this.loadTable(),
+              async mergeInto(...args) {
+                this.table = await this.table.mergeInto(...args);
+              },
+              async append(...args) {
+                this.table = await this.table.append(...args);
+              },
+            };
+            return work(tx);
+          },
+        };
+        const read = async () => {
+          if (format === 'ICEBERG') return Array.fromAsync((await catalog.loadTable()).scan());
+          const snapshot = await writer(fileIO).load();
+          const rows = [];
+          for (const file of snapshot.activeFiles)
+            rows.push(
+              ...(await decodeParquet(await fileIO.read(`${location}/${file.path}`), snapshot.schema)),
+            );
+          return rows;
+        };
+        const run = async (fail = false) => {
+          t.mock.restoreAll();
+          if (format === 'ICEBERG') mockCatalogConnect(t, RestCatalog, async () => catalog);
+          const controller = new AbortController();
+          const kafka = installPartitionedKafka(t, {
+            logs,
+            assignment: [0, 1],
+            controller,
+            beforeCommit: () => {
+              if (fail) throw new Error('lost acknowledgement');
+            },
+          });
+          const materializer = new TableflowMaterializer(settings);
+          const done = materializer.run({ signal: controller.signal });
+          if (fail) await assert.rejects(done, /lost acknowledgement/u);
+          else await done;
+          return { kafka, status: materializer.status };
+        };
+        if (avro) {
+          await run();
+          const initial = await read();
+          assert.deepEqual(initial.map((row) => row.order_key).sort(), ['a', 'b']);
+          assert.ok(initial.every((row) => !Object.hasOwn(row, 'note')));
+          settings.schemaRegistry = registry(2);
+          logs.get(0).push(change('a', 'u', 2, 2, 'paid'));
+          logs.get(1).push(change('c', 'c', 4));
+        }
+        await run(true);
+        const first = await read();
+        assert.deepEqual(first.map((r) => r.id).sort(), [2n, 3n, 4n]);
+        assert.equal(first.find((r) => r.id === 2n).cflt_metadata_offset, 1n);
+        assert.ok(first.every((r) => !Object.hasOwn(r, 'op') && !Object.hasOwn(r, 'after')));
+        if (avro) {
+          assert.equal(first.find((row) => row.id === 2n).note, 'paid');
+          assert.equal(first.find((row) => row.id === 3n).note, null);
+        }
+        const replay = await run();
+        assert.equal(replay.status.recordsWritten, 0n);
+        assert.deepEqual(replay.kafka.seeks, [
+          { partition: 0, offset: 2n },
+          { partition: 1, offset: 2n },
+        ]);
+        if (avro) {
+          logs.get(0).push(change('a', 'd', null, 2));
+          logs.get(1).push(change('b', 'd', null), change('b', null), change('c', 'u', 5, 2));
+        } else {
+          logs.get(0).push(key('a', '{"op":"d","before":{"id":2},"after":null}'));
+          logs
+            .get(1)
+            .push(
+              key('b', '{"op":"d","after":null}'),
+              key('b', null),
+              key('c', '{"op":"u","after":{"id":9007199254740993}}'),
+            );
+        }
+        const delta = await run();
+        assert.equal(delta.status.tombstonesDeleted, 2n);
+        assert.deepEqual(
+          (await read()).map((r) => r.id),
+          [avro ? 5n : 9007199254740993n],
+        );
+        assert.deepEqual((await run()).kafka.seeks, [
+          { partition: 0, offset: 3n },
+          { partition: 1, offset: 5n },
+        ]);
+      },
+    );
+}

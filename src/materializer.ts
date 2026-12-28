@@ -1472,6 +1472,11 @@ export class TableflowMaterializer {
         if (handleInvalidRecord(record, cause)) continue;
         throw cause;
       }
+      // A delete image and the optional following Kafka tombstone share one merge key.
+      if (this.#config.table.valueEnvelope === 'DEBEZIUM' && value.value === null) {
+        latestUpsertEvents.set(this.#upsertIdentity(record), { record, ...(key && { key }) });
+        continue;
+      }
       const schemaPair = JSON.stringify([
         key?.schemaId,
         key?.version,

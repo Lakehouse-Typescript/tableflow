@@ -14,7 +14,7 @@ For an existing Kafka deployment, install the package in your application.
 npm install tableflow
 ```
 
-Set your brokers, topic and catalog in [tableflow.json](docs/usage.md#configure-a-materializer), then run `npx tableflow --config ./tableflow.json`. The CLI defaults to append mode.
+Set your brokers, topic and catalog in [tableflow.json](docs/usage.md#configure-a-materializer), then run `npx tableflow --config ./tableflow.json`. The CLI defaults to append mode. For a keyed change stream, [apply Debezium JSON updates and deletes](docs/materialization.md#debezium-json) with UPSERT or [stream registered Debezium Avro from PostgreSQL into Iceberg](docs/postgres-iceberg.md).
 
 ## Run the local pipeline
 

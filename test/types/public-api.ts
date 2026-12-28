@@ -70,3 +70,17 @@ export type RejectsSilentDeadLetterTopic = Assert<
 export type DeadLetterWithTopicIsValid = Assert<
   AcceptsConfig<DeltaConfig & { table: { recordFailureStrategy: 'DEAD_LETTER'; deadLetterTopic: string } }>
 >;
+
+export type DebeziumNeedsUpsert = Assert<
+  AcceptsConfig<IcebergConfig & { table: { valueEnvelope: 'DEBEZIUM'; writeMode: 'APPEND' } }> extends false
+    ? true
+    : false
+>;
+export type DebeziumUpsertIsValid = Assert<
+  AcceptsConfig<
+    DeltaConfig & {
+      table: { valueEnvelope: 'DEBEZIUM'; writeMode: 'UPSERT' };
+      sourceSchemas: { value: { type: 'JSON'; schema: { type: 'object' } } };
+    }
+  >
+>;

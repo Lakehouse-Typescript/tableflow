@@ -417,6 +417,29 @@ function collectNamedSchemas(input: unknown, namespace: string, namedSchemas: Ma
   if (typeof type === 'object' && type !== null) collectNamedSchemas(type, childNamespace, namedSchemas);
 }
 
+// Debezium commonly defines Value on "before", then references it by name on "after".
+// Keep the original envelope for the wire decoder and map just the row schema to the table.
+export function debeziumAfterSchema(envelope: Record<string, unknown>): Record<string, unknown> {
+  const fields = envelope['fields'];
+  if (!Array.isArray(fields) || !fields.some((field) => field?.name === 'op'))
+    throw new TableflowError('SCHEMA_UNSUPPORTED', 'Debezium Avro requires an op field');
+  const after = fields.find((field) => field?.name === 'after')?.type;
+  const branches = Array.isArray(after) ? after.filter((branch) => branch !== 'null') : [after];
+  const namespace = contextForRecord(envelope).namespace;
+  const definitions = new Map<string, AvroObject>();
+  collectNamedSchemas(envelope, namespace, definitions);
+  let image = branches[0];
+  if (typeof image === 'string') {
+    const fullName = image.includes('.') || !namespace ? image : namespace + '.' + image;
+    image = definitions.get(fullName);
+  }
+  if (branches.length !== 1 || image?.type !== 'record')
+    throw new TableflowError('SCHEMA_UNSUPPORTED', 'Debezium Avro requires a single after record type');
+  const schema = { namespace, ...image } as Record<string, unknown>;
+  avroFieldsForRecord(schema);
+  return schema;
+}
+
 function normalizeValue(value: unknown, input: unknown, context: AvroNormalizationContext): unknown {
   if (value === null || value === undefined) return value ?? null;
   if (Array.isArray(input)) {

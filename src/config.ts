@@ -68,7 +68,6 @@ type TableflowDeltaConfig = { location: string } & (
 type TableflowTableConfig = {
   namespace: readonly string[];
   name?: string;
-  writeMode?: 'APPEND' | 'UPSERT';
   icebergMergeOnRead?: boolean;
   metadataColumnNamingScheme?: 'PORTABLE' | 'DEFAULT';
   allowUncheckpointedExistingTable?: boolean;
@@ -78,9 +77,13 @@ type TableflowTableConfig = {
     maxWaitMs?: number;
   };
 } & (
-  | { recordFailureStrategy?: 'FAIL' | 'SKIP'; deadLetterTopic?: never }
-  | { recordFailureStrategy: 'DEAD_LETTER'; deadLetterTopic: string }
-);
+  | { writeMode?: 'APPEND' | 'UPSERT'; valueEnvelope?: never }
+  | { writeMode: 'UPSERT'; valueEnvelope: 'DEBEZIUM' }
+) &
+  (
+    | { recordFailureStrategy?: 'FAIL' | 'SKIP'; deadLetterTopic?: never }
+    | { recordFailureStrategy: 'DEAD_LETTER'; deadLetterTopic: string }
+  );
 
 export type TableflowMaterializerConfig = TableflowMaterializerBaseConfig &
   (
@@ -181,6 +184,7 @@ export function validateConfig(input: TableflowMaterializerConfig): TableflowMat
       'name',
       'format',
       'writeMode',
+      'valueEnvelope',
       'icebergMergeOnRead',
       'recordFailureStrategy',
       'deadLetterTopic',
@@ -370,6 +374,14 @@ export function validateConfig(input: TableflowMaterializerConfig): TableflowMat
     input.table.writeMode !== 'UPSERT'
   ) {
     throw new TableflowError('INVALID_CONFIG', 'Table write mode must be APPEND or UPSERT');
+  }
+  if (input.table.valueEnvelope !== undefined) {
+    if (input.table.valueEnvelope !== 'DEBEZIUM') {
+      throw new TableflowError('INVALID_CONFIG', 'table.valueEnvelope must be DEBEZIUM');
+    }
+    if (input.table.writeMode !== 'UPSERT') {
+      throw new TableflowError('INVALID_CONFIG', 'DEBEZIUM requires UPSERT');
+    }
   }
   if (input.table.icebergMergeOnRead !== undefined && typeof input.table.icebergMergeOnRead !== 'boolean') {
     throw new TableflowError('INVALID_CONFIG', 'table.icebergMergeOnRead must be a boolean');

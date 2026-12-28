@@ -87,6 +87,47 @@ metadata. With the default `PORTABLE` naming scheme, the columns are:
 Set `table.metadataColumnNamingScheme` to `DEFAULT` to use the `$$topic`,
 `$$partition`, `$$offset`, `$$timestamp`, and `$$leader-epoch` column names.
 
+## Debezium Avro
+
+Set `table.valueEnvelope` to `DEBEZIUM`, `table.writeMode` to `UPSERT`, and
+`schemaRegistry.baseUrl` to your registry. Tableflow decodes the registered
+envelope and projects its `after` record for both current and historical
+schema versions. Nullable additions with a null default flow into the table
+with the same field ID and compatibility checks as ordinary Avro records.
+See [PostgreSQL changes to Iceberg](postgres-iceberg.md) for a complete configuration.
+
+## Debezium JSON
+
+Use one keyed table topic to keep a current-state Iceberg or Delta table. Add
+these settings to the [Iceberg configuration](configuration.md#basic-iceberg-configuration).
+Describe the row inside `after` with an inline JSON Schema or `JSON_SAMPLE`.
+
+```json
+{
+  "sourceSchemas": {
+    "value": { "type": "JSON_SAMPLE", "samples": [{ "id": 5, "name": "Ada" }] }
+  },
+  "table": {
+    "namespace": ["analytics"],
+    "name": "customers",
+    "writeMode": "UPSERT",
+    "valueEnvelope": "DEBEZIUM"
+  }
+}
+```
+
+Send raw JSON values such as `{"op":"u","after":{"id":5,"name":"Ada"}}` or
+a Kafka Connect object with the change under `payload`. Snapshot reads (`r`),
+creates (`c`) and updates (`u`) publish the complete after image. A delete
+(`d`) with a null or omitted after image removes the keyed row. An optional
+Kafka tombstone for the same key is safe to repeat. Other operations and
+malformed images follow `recordFailureStrategy`.
+
+Keep the Kafka key bytes and partition stable for each row. Use an old-key
+delete and a new-key create when a primary key changes. Each batch publishes
+the last change per key and partition together with its Kafka offsets. A restart
+resumes from that checkpoint even if the consumer acknowledgement was lost.
+
 ## Checkpoints and restart
 
 ### Rebuild Avro rows written by 0.2.1

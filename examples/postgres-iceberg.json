@@ -1,0 +1,18 @@
+{
+  "kafka": {
+    "brokers": ["localhost:9092"],
+    "topic": "shop.public.orders",
+    "groupId": "tableflow-shop-orders",
+    "autoOffsetReset": "earliest"
+  },
+  "schemaRegistry": { "baseUrl": "http://localhost:8081" },
+  "wireFormat": { "key": "CONFLUENT", "value": "CONFLUENT" },
+  "catalog": { "url": "http://localhost:8181", "allowLocalFileIO": true },
+  "table": {
+    "namespace": ["analytics"],
+    "name": "orders",
+    "format": "ICEBERG",
+    "writeMode": "UPSERT",
+    "valueEnvelope": "DEBEZIUM"
+  }
+}
