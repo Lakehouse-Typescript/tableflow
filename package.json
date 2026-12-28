@@ -54,6 +54,7 @@
     "docs/",
     "examples/",
     "README.md",
+    "FEATURES.md",
     "LICENSE"
   ],
   "scripts": {

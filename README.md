@@ -2,11 +2,13 @@
 
 Turn Kafka topics into Iceberg or Delta Lake tables and resume from a committed checkpoint. Use inline JSON schemas or Confluent Schema Registry for Avro, JSON Schema and Protobuf. Manage Confluent Tableflow Cloud with the same package.
 
+Node.js 22.15+ · [`tableflow` on npm](https://www.npmjs.com/package/tableflow) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/tableflow/blob/main/FEATURES.md) · [Local and cloud configuration](docs/usage.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+
 [![CI](https://github.com/Lakehouse-Typescript/tableflow/actions/workflows/ci.yml/badge.svg)](https://github.com/Lakehouse-Typescript/tableflow/actions/workflows/ci.yml)
 
-Node.js 22.15+ · [`tableflow` on npm](https://www.npmjs.com/package/tableflow) · [Features](https://github.com/Lakehouse-Typescript/tableflow/blob/main/FEATURES.md) · [Local and cloud configuration](docs/usage.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+<a id="install-and-start"></a>
 
-## Install and start
+## Quick start
 
 For an existing Kafka deployment, install the package in your application.
 
