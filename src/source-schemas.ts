@@ -9,7 +9,7 @@ import type {
   SchemaReference,
   SchemaSubjectVersionResponse,
 } from './schema-registry-client.js';
-import { avroFieldsForRecord, debeziumAfterSchema, normalizeAvroRecord } from './avro-schema.js';
+import { avroFieldsForRecord, debeziumImageSchema, normalizeAvroRecord } from './avro-schema.js';
 import { decodeConfluentJson, decodeJsonPayload, parseLosslessJson } from './confluent-json.js';
 import type { JsonSchemaReference, JsonSchemaValidator } from './json-schema.js';
 import {
@@ -22,10 +22,12 @@ import { TableflowError } from './errors.js';
 import { inferJsonSchema } from './json-inference.js';
 import { LosslessJsonNumber } from './json-number.js';
 import { BoundedMap } from './bounded-map.js';
+import { getRecordValue } from './record.js';
 import {
   compileJsonSchemaValidator,
   jsonSchemaForEvolution,
   normalizeJsonRecord,
+  normalizeJsonValue,
   resolveJsonSchemaReferences,
 } from './json-schema.js';
 import { icebergSchemaForSources } from './schema-mapping.js';
@@ -52,6 +54,7 @@ interface CachedSchema {
   protobuf?: CompiledProtobufSchema;
   validateJson?: JsonSchemaValidator;
   afterSchema?: Record<string, unknown>;
+  beforeSchema?: Record<string, unknown>;
 }
 
 export interface DecodedValue {
@@ -66,6 +69,7 @@ export interface DecodedValue {
   protobufMessageName?: string;
   fields?: FieldDefinition[];
   value: unknown;
+  deleteBefore?: Record<string, unknown>;
 }
 
 export interface ResolvedSourceSchema {
@@ -89,7 +93,10 @@ function recordValue(value: unknown, label: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-function debeziumImage(input: unknown): Record<string, unknown> | null {
+function debeziumImage(input: unknown): {
+  value: Record<string, unknown> | null;
+  deleteBefore?: Record<string, unknown>;
+} {
   const outer = recordValue(input, 'Debezium envelope');
   const change = Object.hasOwn(outer, 'payload') ? recordValue(outer['payload'], 'Debezium payload') : outer;
   const op = change['op'];
@@ -97,12 +104,15 @@ function debeziumImage(input: unknown): Record<string, unknown> | null {
   if (op === 'd') {
     if (after != null)
       throw new TableflowError('KAFKA_RECORD_INVALID', 'Debezium delete expects a null after image');
-    return null;
+    const before = change['before'];
+    return before == null
+      ? { value: null }
+      : { value: null, deleteBefore: recordValue(before, 'Debezium before image') };
   }
   if (op !== 'r' && op !== 'c' && op !== 'u') {
     throw new TableflowError('KAFKA_RECORD_INVALID', 'Expected Debezium operation r, c, u or d');
   }
-  return recordValue(after, 'Debezium after image');
+  return { value: recordValue(after, 'Debezium after image') };
 }
 
 function rethrowSchemaIdFailure(cause: unknown, schemaId: number): never {
@@ -138,6 +148,34 @@ export function normalizeSourceRecord(decoded: DecodedValue): Record<string, unk
   if (decoded.schemaType === 'AVRO') return normalizeAvroRecord(decoded.value, decoded.schema);
   if (decoded.schemaType === 'JSON') return normalizeJsonRecord(decoded.value, decoded.schema);
   return recordValue(decoded.value, 'Protobuf value');
+}
+
+// A delete can contain only the old key. Keep omitted fields distinct from explicit nulls.
+export function normalizeDeleteKeys(
+  decoded: DecodedValue,
+  before: Record<string, unknown>,
+  keys: Record<string, unknown>,
+  key: DecodedValue,
+): Record<string, unknown> {
+  const names = Object.keys(keys).filter((name) => Object.hasOwn(before, name));
+  if (names.length === 0) return {};
+  if (decoded.schemaType === 'AVRO') {
+    const selected = Object.fromEntries(names.map((name) => [name, before[name]]));
+    const fields = normalizeAvroRecord(selected, decoded.schema);
+    return Object.fromEntries(names.map((name) => [name, fields[name]]));
+  }
+  const properties = decoded.schema['properties'] as Record<string, unknown> | undefined;
+  // A key column can be absent from the projected row schema.
+  const keyProperties =
+    key.schemaType === 'JSON' ? (key.schema['properties'] as Record<string, unknown>) : undefined;
+  return Object.fromEntries(
+    names.map((name) => {
+      const type =
+        (properties && getRecordValue(properties, name)) ??
+        (keyProperties && getRecordValue(keyProperties, name));
+      return [name, type === undefined ? before[name] : normalizeJsonValue(before[name], type)];
+    }),
+  );
 }
 
 function evolutionSchemaFor(
@@ -252,7 +290,7 @@ export class SourceSchemas {
     const evolutionSchema = evolutionSchemaFor(inline, role)!;
     const cdc = role === 'value' && this.config.table?.valueEnvelope === 'DEBEZIUM';
     const payload = decodeJsonPayload(input);
-    const value = cdc ? debeziumImage(payload) : payload;
+    const { value, deleteBefore } = cdc ? debeziumImage(payload) : { value: payload };
     if (!cdc || value !== null) inline.validateJson!(value);
     this.#schemaEvolution.observe(role, `inline:${subject}`, 1, evolutionSchema);
     return {
@@ -264,6 +302,7 @@ export class SourceSchemas {
       evolutionSchema,
       text: inline.text,
       schemaType: 'JSON',
+      ...(deleteBefore && { deleteBefore }),
       value: cdc && value === null ? null : recordValue(value, `Kafka ${role}`),
     };
   }
@@ -295,7 +334,7 @@ export class SourceSchemas {
     if (role !== 'value' || this.config.table?.valueEnvelope !== 'DEBEZIUM') return;
     if (cached.schemaType !== 'AVRO' || !cached.schema)
       throw new TableflowError('SCHEMA_UNSUPPORTED', 'Registered Debezium values require Avro envelopes');
-    return (cached.afterSchema ??= debeziumAfterSchema(cached.schema));
+    return (cached.afterSchema ??= debeziumImageSchema(cached.schema, 'after'));
   }
 
   #decodeSchema(
@@ -327,6 +366,7 @@ export class SourceSchemas {
     const evolutionSchema = afterSchema ?? evolutionSchemaFor(cached, role);
     let schema: Record<string, unknown>;
     let value: unknown;
+    let deleteBefore: Record<string, unknown> | undefined;
     let fields: FieldDefinition[] | undefined;
     let protobufMessageName: string | undefined;
     if (cached.schemaType === 'PROTOBUF') {
@@ -349,8 +389,16 @@ export class SourceSchemas {
               ...(cached.schema && { schema: cached.schema }),
               ...(cached.validateJson && { validate: cached.validateJson }),
             });
-      schema = afterSchema ?? cachedSchema;
-      value = afterSchema ? debeziumImage(decoded.value) : decoded.value;
+      if (afterSchema) {
+        ({ value, deleteBefore } = debeziumImage(decoded.value));
+        // A connector may encode the previous key with a different logical type or precision.
+        schema = deleteBefore
+          ? (cached.beforeSchema ??= debeziumImageSchema(cachedSchema, 'before'))
+          : afterSchema;
+      } else {
+        schema = cachedSchema;
+        value = decoded.value;
+      }
     }
     this.#schemaEvolution.observe(role, subject, version, evolutionSchema ?? schema, protobufMessageName);
     return {
@@ -364,6 +412,7 @@ export class SourceSchemas {
       schemaType: cached.schemaType,
       ...(protobufMessageName && { protobufMessageName }),
       ...(fields && { fields }),
+      ...(deleteBefore && { deleteBefore }),
       value: role === 'value' && !(afterSchema && value === null) ? recordValue(value, 'Kafka value') : value,
     };
   }

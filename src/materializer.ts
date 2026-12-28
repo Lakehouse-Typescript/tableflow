@@ -30,7 +30,12 @@ import { icebergSchemaForSources } from './schema-mapping.js';
 import { DeltaTableWriter } from './delta-table.js';
 import type { DeltaTableSnapshot } from './delta-table.js';
 import { getRecordValue, setRecordValue } from './record.js';
-import { SourceSchemas, normalizeSourceRecord, schemaIsRecord } from './source-schemas.js';
+import {
+  SourceSchemas,
+  normalizeDeleteKeys,
+  normalizeSourceRecord,
+  schemaIsRecord,
+} from './source-schemas.js';
 import type { DecodedValue, ResolvedSourceSchema } from './source-schemas.js';
 import { metadataNames, sameSchema, schemaAllowsHistoricalProjection } from './table-schema.js';
 
@@ -274,23 +279,28 @@ function coerceValue(value: unknown, type: IcebergType): unknown {
   }
 }
 
+function checkDebeziumKey(
+  keys: Record<string, unknown>,
+  fields: Record<string, unknown>,
+  schema: Schema,
+  image: 'before' | 'after',
+) {
+  for (const { name, type } of schema.fields) {
+    if (!Object.hasOwn(keys, name) || !Object.hasOwn(fields, name)) continue;
+    if (!isDeepStrictEqual(coerceValue(keys[name], type), coerceValue(fields[name], type))) {
+      throw new TableflowError(
+        'KAFKA_RECORD_INVALID',
+        `Debezium key field '${name}' differs from the ${image} image`,
+      );
+    }
+  }
+}
+
 function sourceRow(key: DecodedValue | undefined, value: DecodedValue, debeziumSchema?: Schema) {
   const fields = normalizeSourceRecord(value);
   if (!key || !schemaIsRecord(key.schemaType, key.schema)) return { ...fields };
   const keys = normalizeSourceRecord(key);
-  // The raw Kafka key controls later updates and deletes. Check the displayed
-  // identity before a conflicting after image can create or evolve a table.
-  if (debeziumSchema) {
-    for (const { name, type } of debeziumSchema.fields) {
-      if (!Object.hasOwn(keys, name) || !Object.hasOwn(fields, name)) continue;
-      if (!isDeepStrictEqual(coerceValue(keys[name], type), coerceValue(fields[name], type))) {
-        throw new TableflowError(
-          'KAFKA_RECORD_INVALID',
-          `Debezium key field '${name}' differs from the after image`,
-        );
-      }
-    }
-  }
+  if (debeziumSchema) checkDebeziumKey(keys, fields, debeziumSchema, 'after');
   return { ...keys, ...fields };
 }
 
@@ -1407,6 +1417,7 @@ export class TableflowMaterializer {
     const subjectVersions = new Map<string, number[]>();
     const schemaHistory = new Map<string, Map<number, ResolvedSourceSchema>>();
     const validatedSchemaPairs = new Map<string, Schema>();
+    const deleteKeySchemas = new WeakMap<object, Schema>();
 
     const appendRows: Record<string, unknown>[] = [];
     const latestUpsertEvents = new Map<string, MaterializedEvent>();
@@ -1486,8 +1497,31 @@ export class TableflowMaterializer {
         if (handleInvalidRecord(record, cause)) continue;
         throw cause;
       }
-      // A delete image and the optional following Kafka tombstone share one merge key.
+      // The before image can have a different schema from the after image.
+      // Compare just the supplied key fields before replacing a pending upsert.
       if (this.#config.table.valueEnvelope === 'DEBEZIUM' && value.value === null) {
+        if (key && value.deleteBefore && schemaIsRecord(key.schemaType, key.schema)) {
+          try {
+            const keys = normalizeSourceRecord(key);
+            const before = normalizeDeleteKeys(value, value.deleteBefore, keys, key);
+            if (Object.keys(before).length) {
+              const definition = key.fields ?? key.schema;
+              let schema = deleteKeySchemas.get(definition);
+              if (!schema) {
+                schema = icebergSchemaForSources(
+                  undefined,
+                  { format: key.schemaType, schema: key.schema, ...(key.fields && { fields: key.fields }) },
+                  metadataNamesForTable,
+                );
+                deleteKeySchemas.set(definition, schema);
+              }
+              checkDebeziumKey(keys, before, schema, 'before');
+            }
+          } catch (cause) {
+            if (handleInvalidRecord(record, cause)) continue;
+            throw cause;
+          }
+        }
         latestUpsertEvents.set(this.#upsertIdentity(record), { record, ...(key && { key }) });
         continue;
       }

@@ -145,10 +145,13 @@ malformed images follow `recordFailureStrategy`.
 
 Keep the Kafka key bytes and partition stable for each row. Use an old-key
 delete and a new-key create when a primary key changes. For both JSON and
-Avro, Tableflow compares fields shared by the decoded key and the after
-image using their Iceberg types. A conflict follows `recordFailureStrategy`.
+Avro, Tableflow compares decoded key fields with the after image on writes
+and the supplied before image on deletes. It compares shared fields using
+their Iceberg types. A partial before image can contain just the key.
+A conflict follows `recordFailureStrategy`.
 With `SKIP` or `DEAD_LETTER`, the last valid change for that key still applies.
-Opaque keys continue to identify rows by their bytes and partition.
+Each Kafka tombstone is a separate delete by key. Opaque keys identify
+rows by their bytes and partition.
 
 Each batch publishes the last change per key and partition together with its
 Kafka offsets. A restart resumes from that checkpoint even if the consumer

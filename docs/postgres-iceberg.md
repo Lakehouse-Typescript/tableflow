@@ -60,6 +60,11 @@ defined by `before`. Snapshot and create operations insert a row, updates
 replace its value, and a delete and its optional tombstone share one key.
 Keep key serialization and partition routing stable.
 
+For a delete, Tableflow compares each key field present in `before` with
+the decoded Kafka key. It uses each Avro record's own logical types, so a
+timestamp of 1 millisecond matches 1,000 microseconds. A conflicting field
+follows the configured [record failure strategy](configuration.md#dead-letter-topic).
+
 ## Check schema evolution and replay
 
 After both initial rows appear in `analytics.orders`, run the following SQL
