@@ -18,4 +18,4 @@
 - Use `TableflowCloudClient` to manage topics and catalog integrations.
 - Collect all pages of regions, topics or integrations through the client's listing helpers.
 
-[Use the TypeScript API](README.md#use-the-typescript-api) · [Run the local pipeline](README.md#run-the-local-pipeline) · [Materialization](docs/materialization.md) · [Manage Tableflow Cloud](README.md#manage-tableflow-cloud)
+[Use the TypeScript API](docs/usage.md#use-the-typescript-api) · [Run the local pipeline](README.md#run-the-local-pipeline) · [Materialization](docs/materialization.md) · [Manage Tableflow Cloud](docs/usage.md#manage-tableflow-cloud)
