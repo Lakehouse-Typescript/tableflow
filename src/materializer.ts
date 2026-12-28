@@ -4,6 +4,7 @@ import { link, mkdir, open, rename, rm } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 import type { RestTable } from 'iceberg-typescript';
 import type { RestTransaction } from 'iceberg-typescript/rest';
 import { decimalParts, mutableSchema, type IcebergType, type Schema } from './schema-types.js';
@@ -271,6 +272,26 @@ function coerceValue(value: unknown, type: IcebergType): unknown {
       );
     }
   }
+}
+
+function sourceRow(key: DecodedValue | undefined, value: DecodedValue, debeziumSchema?: Schema) {
+  const fields = normalizeSourceRecord(value);
+  if (!key || !schemaIsRecord(key.schemaType, key.schema)) return { ...fields };
+  const keys = normalizeSourceRecord(key);
+  // The raw Kafka key controls later updates and deletes. Check the displayed
+  // identity before a conflicting after image can create or evolve a table.
+  if (debeziumSchema) {
+    for (const { name, type } of debeziumSchema.fields) {
+      if (!Object.hasOwn(keys, name) || !Object.hasOwn(fields, name)) continue;
+      if (!isDeepStrictEqual(coerceValue(keys[name], type), coerceValue(fields[name], type))) {
+        throw new TableflowError(
+          'KAFKA_RECORD_INVALID',
+          `Debezium key field '${name}' differs from the after image`,
+        );
+      }
+    }
+  }
+  return { ...keys, ...fields };
 }
 
 function rowForTable(row: Record<string, unknown>, schema: Schema): Record<string, unknown> {
@@ -1404,14 +1425,7 @@ export class TableflowMaterializer {
       return true;
     };
     const metadataNamesForTable = metadataNames(this.#config.table.metadataColumnNamingScheme ?? 'PORTABLE');
-    const tableRow = ({ record, key, value }: MaterializedEvent): Record<string, unknown> => {
-      if (!value) {
-        throw new TableflowError('KAFKA_RECORD_INVALID', 'Kafka tombstone has no table row');
-      }
-      const row: Record<string, unknown> = {
-        ...(key && schemaIsRecord(key.schemaType, key.schema) ? normalizeSourceRecord(key) : {}),
-        ...normalizeSourceRecord(value),
-      };
+    const tableRow = (record: KafkaConsumerRecord, row: Record<string, unknown>) => {
       row['cflt_key'] = record.key === null ? null : Buffer.from(record.key).toString('base64');
       row[metadataNamesForTable[0]] = record.topic;
       row[metadataNamesForTable[1]] = record.partition;
@@ -1485,23 +1499,36 @@ export class TableflowMaterializer {
         value.version,
         value.protobufMessageName,
       ]);
-      if (!this.#tableSchema || validatedSchemaPairs.get(schemaPair) !== this.#tableSchema) {
-        const schema = icebergSchemaForSources(
-          key
-            ? {
-                format: key.schemaType,
-                schema: key.schema,
-                ...(key.fields && { fields: key.fields }),
-              }
-            : undefined,
-          {
-            format: value.schemaType,
-            schema: value.schema,
-            ...(value.fields && { fields: value.fields }),
-          },
-          metadataNamesForTable,
-          mode === 'APPEND',
-        );
+      const cached = validatedSchemaPairs.get(schemaPair);
+      const validated = cached && cached === this.#tableSchema;
+      const schema = validated
+        ? cached
+        : icebergSchemaForSources(
+            key
+              ? {
+                  format: key.schemaType,
+                  schema: key.schema,
+                  ...(key.fields && { fields: key.fields }),
+                }
+              : undefined,
+            {
+              format: value.schemaType,
+              schema: value.schema,
+              ...(value.fields && { fields: value.fields }),
+            },
+            metadataNamesForTable,
+            mode === 'APPEND',
+          );
+      let checked: Record<string, unknown> | undefined;
+      if (this.#config.table.valueEnvelope === 'DEBEZIUM' && key) {
+        try {
+          checked = sourceRow(key, value, schema);
+        } catch (cause) {
+          if (handleInvalidRecord(record, cause)) continue;
+          throw cause;
+        }
+      }
+      if (!validated) {
         const historicalResolution = await this.#schemas.historicalTargetSchema(
           schema,
           key ? [value, key] : [value],
@@ -1533,7 +1560,7 @@ export class TableflowMaterializer {
       const event = { record, value, ...(key && { key }) };
       let row: Record<string, unknown>;
       try {
-        row = tableRow(event);
+        row = tableRow(record, checked ?? sourceRow(key, value));
       } catch (cause) {
         if (handleInvalidRecord(record, cause)) continue;
         throw cause;

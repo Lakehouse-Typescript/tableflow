@@ -16,9 +16,29 @@ types, required properties, enumerations, numeric and string constraints, and
 standard formats. JSON `date` values map to Iceberg dates, and `date-time`
 values map to microsecond timestamps.
 
+For a nullable JSON field, use `"type": ["string", "null"]` or pair one
+typed branch with `{"type": "null"}` in `anyOf` or `oneOf`. Tableflow applies
+the same mapping to nested records, list elements and map values. A required
+property can still accept an explicit null. Field descriptions and Connect
+column positions carry through to the table schema.
+
+When the root schema allows both an object and null, send an object for each
+row. A Kafka tombstone is a message with a null value at the protocol level.
+JSON numbers such as `0e+12` and `-0.0e-9` map to zero in double columns.
+
+For backward-compatible additions under a strict registry policy, start with
+`"additionalProperties": false` on the record. A later schema can then add
+an optional typed field with a null default. The original schema guarantees
+that earlier records used only the fields declared at the time.
+
 Before each write, rows are checked against Iceberg integer ranges, decimal
 precision and scale, required nested values, fixed byte lengths, and the
 precision supported by their timestamp types.
+
+For a Kafka Connect Decimal field with `"connect.type": "bytes"`, send the
+signed, big-endian unscaled integer as base64. At scale 2, `"BNI="` represents
+`12.34` and `"1234"` represents `-26588.24`. For plain decimal strings, use
+the Decimal logical type with the precision and scale alone.
 
 For keys, `AUTO` decodes Confluent-framed keys and keeps unframed keys as bytes.
 Set `wireFormat.key` to `RAW` to decode raw keys with the latest key subject
@@ -124,9 +144,15 @@ Kafka tombstone for the same key is safe to repeat. Other operations and
 malformed images follow `recordFailureStrategy`.
 
 Keep the Kafka key bytes and partition stable for each row. Use an old-key
-delete and a new-key create when a primary key changes. Each batch publishes
-the last change per key and partition together with its Kafka offsets. A restart
-resumes from that checkpoint even if the consumer acknowledgement was lost.
+delete and a new-key create when a primary key changes. For both JSON and
+Avro, Tableflow compares fields shared by the decoded key and the after
+image using their Iceberg types. A conflict follows `recordFailureStrategy`.
+With `SKIP` or `DEAD_LETTER`, the last valid change for that key still applies.
+Opaque keys continue to identify rows by their bytes and partition.
+
+Each batch publishes the last change per key and partition together with its
+Kafka offsets. A restart resumes from that checkpoint even if the consumer
+acknowledgement was lost.
 
 ## Checkpoints and restart
 

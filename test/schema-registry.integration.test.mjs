@@ -158,14 +158,19 @@ test(
         type: 'object',
         properties: { id: { type: 'integer' } },
         required: ['id'],
+        additionalProperties: false,
       }),
     };
     const evolvedSchema = {
       schemaType: 'JSON',
       schema: JSON.stringify({
         type: 'object',
-        properties: { id: { type: 'integer' }, note: { type: 'string' } },
+        properties: {
+          id: { type: 'integer' },
+          note: { anyOf: [{ type: 'string' }, { type: 'null' }], default: null },
+        },
         required: ['id'],
+        additionalProperties: false,
       }),
     };
     const initialRegistration = await registryRequest(
@@ -179,7 +184,7 @@ test(
       `/compatibility/subjects/${subject}/versions/latest?verbose=true`,
       evolvedSchema,
     );
-    assert.equal(compatibility.is_compatible, true);
+    assert.equal(compatibility.is_compatible, true, JSON.stringify(compatibility));
 
     const storage = memoryFileIO();
     const controller = new AbortController();

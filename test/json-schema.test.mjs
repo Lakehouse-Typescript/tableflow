@@ -437,3 +437,97 @@ test('maps optional Connect records and indexed fields while preserving their ty
   );
   assert.deepEqual(normalizeJsonRecord({ id: null, name: 'order' }, schema), { id: null, name: 'order' });
 });
+
+test('maps annotated nullable fields, list elements and map values through references', () => {
+  const schema = resolveJsonSchemaReferences({
+    $defs: {
+      amount: { type: 'number', title: 'connect.Decimal', 'connect.parameters': { precision: 9, scale: 2 } },
+      missing: { type: 'null', description: 'Missing amount' },
+    },
+    type: 'object',
+    required: ['amount', 'items', 'dates'],
+    properties: {
+      amount: {
+        anyOf: [{ $ref: '#/$defs/amount' }, { $ref: '#/$defs/missing' }],
+        title: 'Order amount',
+        description: 'Amount paid',
+        default: null,
+        'connect.index': 0,
+      },
+      items: {
+        type: 'array',
+        items: { description: 'Label', oneOf: [{ type: 'null' }, { type: 'string', minLength: 2 }] },
+      },
+      dates: {
+        type: 'object',
+        additionalProperties: { anyOf: [{ type: 'string', format: 'date' }, { type: 'null' }] },
+      },
+    },
+  });
+  assert.deepEqual(jsonSchemaFieldDefinitions(schema), [
+    { name: 'amount', type: 'decimal(9,2)', required: false, doc: 'Amount paid' },
+    {
+      name: 'dates',
+      type: { type: 'map', key: 'string', value: 'date', valueRequired: false },
+      required: true,
+    },
+    { name: 'items', type: { type: 'list', element: 'string', elementRequired: false }, required: true },
+  ]);
+  assert.deepEqual(
+    normalizeJsonRecord(
+      {
+        amount: new LosslessJsonNumber('123.40'),
+        items: ['ok', null],
+        dates: { sent: '1970-01-04', paid: null },
+      },
+      schema,
+    ),
+    { amount: '123.4', items: ['ok', null], dates: { sent: 3, paid: null } },
+  );
+  assert.deepEqual(jsonSchemaForEvolution(schema).fields, [
+    { name: 'amount', type: ['null', 'number'], default: null },
+    { name: 'items', type: { type: 'array', items: ['null', 'string'] } },
+    { name: 'dates', type: { type: 'map', values: ['null', 'string'] } },
+  ]);
+});
+
+test('a nullable wrapper title leaves the logical type to its data branch', () => {
+  for (const title of ['Shipping.Decimal', 'Shipping.Date', 'Shipping.Timestamp']) {
+    const schema = resolveJsonSchemaReferences({
+      type: 'object',
+      properties: { label: { title, anyOf: [{ type: 'null' }, { type: 'string' }] } },
+    });
+    assert.deepEqual(jsonSchemaFieldDefinitions(schema), [
+      { name: 'label', type: 'string', required: false },
+    ]);
+    assert.deepEqual(normalizeJsonRecord({ label: 'hello' }, schema), { label: 'hello' });
+  }
+});
+
+test('leaves ambiguous unions and shape constraints for explicit schema handling', () => {
+  const nil = { type: 'null' };
+  const text = { type: 'string' };
+  for (const field of [
+    { anyOf: [text, { type: 'integer' }] },
+    { oneOf: [nil, text, { type: 'integer' }] },
+    { anyOf: [nil, nil] },
+    { oneOf: [nil, { ...text, nullable: true }] },
+    { oneOf: [nil, text], type: 'string' },
+    { anyOf: [nil, text], oneOf: [nil, text] },
+    { anyOf: [nil, { type: 'object', properties: {} }], properties: { id: text } },
+  ]) {
+    const schema = resolveJsonSchemaReferences({ type: 'object', properties: { field } });
+    assert.throws(() => jsonSchemaFieldDefinitions(schema), { code: 'SCHEMA_UNSUPPORTED' });
+  }
+});
+
+test('distinguishes scientific zero from a nonzero value that underflows a double', () => {
+  for (const token of ['0e+12', '-0.0e-9', '0E-5000', '-0.000E+99999']) {
+    assert.equal(normalizeJsonValue(new LosslessJsonNumber(token), 'number'), Number(token));
+  }
+  for (const token of ['1e-324', '-2e-324', '1e309', '0.123456789012345678']) {
+    assert.throws(() => normalizeJsonValue(new LosslessJsonNumber(token), 'number'), {
+      code: 'KAFKA_RECORD_INVALID',
+    });
+  }
+});

@@ -181,17 +181,22 @@ for (const format of ['DELTA', ...(process.env.ICEBERG_CATALOG_CLI ? ['ICEBERG']
           headers: { 'content-type': 'application/vnd.schemaregistry.v1+json' },
           body: JSON.stringify({
             schemaType: 'JSON',
-            schema: JSON.stringify({ type: 'object', properties, required: ['id'] }),
+            schema: JSON.stringify({
+              type: 'object',
+              properties,
+              required: ['id'],
+              additionalProperties: false,
+            }),
           }),
         });
         const body = await response.json();
         assert.equal(response.status, 200, JSON.stringify(body));
         return body.id;
       };
-      const frame = (id, value) => {
+      const frame = (id, json) => {
         const header = Buffer.alloc(5);
         header.writeUInt32BE(id, 1);
-        return Buffer.concat([header, Buffer.from(JSON.stringify(value))]);
+        return Buffer.concat([header, Buffer.from(json)]);
       };
       const send = (messages) => client.send({ topic: 'orders', messages });
       const location = join(root, 'table');
@@ -252,8 +257,8 @@ for (const format of ['DELTA', ...(process.env.ICEBERG_CATALOG_CLI ? ['ICEBERG']
 
       const first = await register({ id: { type: 'integer' } });
       await send([
-        { key: Buffer.from('a'), value: frame(first, { id: 1 }) },
-        { key: Buffer.from('b'), value: frame(first, { id: 2 }) },
+        { key: Buffer.from('a'), value: frame(first, '{"id":1}') },
+        { key: Buffer.from('b'), value: frame(first, '{"id":2}') },
         { key: Buffer.from('a'), value: Buffer.from([0xff, 0x00]) },
       ]);
       const initial = await materialize(3);
@@ -261,9 +266,17 @@ for (const format of ['DELTA', ...(process.env.ICEBERG_CATALOG_CLI ? ['ICEBERG']
       assert.equal(initial.recordsSkipped, 1n);
       assert.equal(initial.lastSkippedRecord.deadLetterTopic, 'orders.rejected');
 
-      const second = await register({ id: { type: 'integer' }, note: { type: 'string' } });
+      const second = await register({
+        id: { type: 'integer' },
+        note: { oneOf: [{ type: 'null' }, { type: 'string', minLength: 2 }], description: 'Comment' },
+        amount: { anyOf: [{ type: 'number' }, { type: 'null' }], default: null },
+        tags: { type: 'array', items: { anyOf: [{ type: 'null' }, { type: 'string' }] } },
+      });
       await send([
-        { key: Buffer.from('a'), value: frame(second, { id: 1, note: 'updated' }) },
+        {
+          key: Buffer.from('a'),
+          value: frame(second, '{"id":1,"note":"updated","amount":0e+12,"tags":["blue",null]}'),
+        },
         { key: Buffer.from('b'), value: null },
       ]);
       const resumed = await materialize(2);
@@ -313,6 +326,8 @@ for (const format of ['DELTA', ...(process.env.ICEBERG_CATALOG_CLI ? ['ICEBERG']
       }
       assert.equal(rows.length, 1);
       assert.equal(rows[0].note, 'updated');
+      assert.equal(rows[0].amount, 0);
+      assert.deepEqual(rows[0].tags, ['blue', null]);
       assert.equal(rows[0].cflt_key, Buffer.from('a').toString('base64'));
     },
   );

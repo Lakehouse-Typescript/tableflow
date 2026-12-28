@@ -69,6 +69,31 @@ test('resolves local references in inline schemas', async () => {
   });
 });
 
+test('validates the original nullable schema and requires a record for a table row', async () => {
+  const schema = {
+    $schema: 'https://json-schema.org/draft/2020-12/schema',
+    $defs: { label: { type: 'string', minLength: 2 } },
+    anyOf: [
+      { type: 'null' },
+      {
+        type: 'object',
+        properties: { label: { oneOf: [{ $ref: '#/$defs/label' }, { type: 'null' }], description: 'Label' } },
+        required: ['label'],
+      },
+    ],
+  };
+  const sources = new SourceSchemas(
+    validateConfig({ ...base, sourceSchemas: { value: { type: 'JSON', schema } } }),
+    undefined,
+  );
+  const decode = (text) => sources.decode(Buffer.from(text), 'value', new Map());
+  assert.deepEqual(normalizeSourceRecord(await decode('{"label":"OK"}')), { label: 'OK' });
+  assert.deepEqual(normalizeSourceRecord(await decode('{"label":null}')), { label: null });
+  for (const text of ['null', '{}', '{"label":"x"}', '{"label":5}']) {
+    await assert.rejects(decode(text), { code: 'KAFKA_RECORD_INVALID' });
+  }
+});
+
 test('validates schema sources and wire formats', () => {
   const value = { type: 'JSON_SAMPLE', samples: [{ id: 1 }] };
   assert.throws(() => validateConfig(base), /Schema Registry URL/u);

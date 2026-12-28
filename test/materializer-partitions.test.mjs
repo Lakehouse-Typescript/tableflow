@@ -7,7 +7,7 @@ import { DeltaTableWriter } from '../dist/delta-table.js';
 import { TableflowMaterializer } from '../dist/materializer.js';
 import { icebergSchemaForSources } from '../dist/schema-mapping.js';
 import { metadataNames } from '../dist/table-schema.js';
-import { change, registry } from './support/debezium-avro.mjs';
+import { change, keySchema, registry } from './support/debezium-avro.mjs';
 import { installPartitionedKafka } from './support/partitioned-kafka.mjs';
 import { mockCatalogConnect } from './support/transactional-catalog.mjs';
 
@@ -831,6 +831,113 @@ test('stopping while waiting for Kafka leaves the batch uncommitted', async (t) 
   assert.equal(worker.status.state, 'stopped');
   assert.equal(worker.status.recordsSkipped, 0n);
   assert.equal(kafka.commits.length, 0);
+});
+
+const cdcTable = { writeMode: 'UPSERT', valueEnvelope: 'DEBEZIUM', batch: { maxWaitMs: 0 } };
+const jsonChange = (key, id) => () => ({
+  key: Buffer.from(`{"id":${key}}`),
+  value: Buffer.from(`{"op":"u","after":{"id":${id}}}`),
+});
+const jsonSources = {
+  key: { type: 'JSON', schema: jsonSchema },
+  value: { type: 'JSON', schema: jsonSchema },
+};
+
+test('a Debezium key conflict fails before table creation or offset acknowledgement', async (t) => {
+  const fileIO = memoryFileIO();
+  const controller = new AbortController();
+  const kafka = installPartitionedKafka(t, {
+    logs: new Map([[0, [jsonChange(9007199254740992n, 9007199254740993n)]]]),
+    assignment: [0],
+    controller,
+  });
+  const worker = new TableflowMaterializer(config(fileIO, { table: cdcTable, sourceSchemas: jsonSources }));
+  await assert.rejects(worker.run({ signal: controller.signal }), {
+    code: 'KAFKA_RECORD_INVALID',
+    message: /partition 0 offset 0: .*key.*'id'.*after/u,
+  });
+  assert.equal(fileIO.files.size, 0);
+  assert.equal(kafka.commits.length, 0);
+});
+
+for (const strategy of ['SKIP', 'DEAD_LETTER']) {
+  test(`Debezium ${strategy} retains the last valid change for a conflicting key`, async (t) => {
+    const fileIO = memoryFileIO();
+    const controller = new AbortController();
+    const key = 9007199254740993n;
+    const conflict = jsonChange(key, key + 1n);
+    const kafka = installPartitionedKafka(t, {
+      logs: new Map([[0, [jsonChange(key, key), conflict]]]),
+      assignment: [0],
+      controller,
+    });
+    const policy = strategy === 'SKIP' ? { recordFailureStrategy: strategy } : deadLetters;
+    const rejected = [];
+    if (strategy === 'DEAD_LETTER') {
+      installDeadLetterProducer(t, async ({ messages }) => {
+        rejected.push(...messages.map((m) => JSON.parse(m.value)));
+        return [receipt(0)];
+      });
+    }
+    const worker = new TableflowMaterializer(
+      config(fileIO, { table: { ...cdcTable, ...policy }, sourceSchemas: jsonSources }),
+    );
+    await worker.run({ signal: controller.signal });
+    const snapshot = await writer(fileIO).load();
+    assert.equal(snapshot.sourceOffsets.get('orders\u00000').nextOffset, 2n);
+    assert.equal(kafka.committed.get(0), 2n);
+    assert.equal(worker.status.recordsSkipped, 1n);
+    assert.equal(worker.status.recordsWritten, 1n);
+    assert.equal(snapshot.activeFiles.length, 1);
+    const rows = await decodeParquet(
+      await fileIO.read(`${location}/${snapshot.activeFiles[0].path}`),
+      snapshot.schema,
+    );
+    assert.deepEqual(
+      rows.map((r) => [r.id, r.cflt_metadata_offset]),
+      [[key, 0n]],
+    );
+    if (strategy === 'DEAD_LETTER') {
+      assert.equal(rejected.length, 1);
+      assert.equal(rejected[0].valueBase64, conflict().value.toString('base64'));
+      assert.equal(rejected[0].offset, '1');
+      assert.equal(rejected[0].error.code, 'KAFKA_RECORD_INVALID');
+    }
+  });
+}
+
+test('registered Debezium Avro checks shared fields before evolving the table', async (t) => {
+  const fileIO = memoryFileIO();
+  const key = keySchema();
+  key.schema = JSON.stringify({ type: 'record', name: 'Key', fields: [{ name: 'id', type: 'long' }] });
+  const message = (id, version) => () => ({
+    key: Buffer.from([0, 0, 0, 0, 9, 2]), // Avro long 1
+    value: change('', 'u', id, version)().value,
+  });
+  const logs = new Map([[0, [message(1, 1)]]]);
+  for (const version of [1, 2]) {
+    t.mock.restoreAll();
+    const controller = new AbortController();
+    const kafka = installPartitionedKafka(t, { logs, assignment: [0], controller });
+    const settings = config(fileIO, { table: cdcTable, schemaRegistry: registry(version, key) });
+    delete settings.sourceSchemas;
+    const worker = new TableflowMaterializer(settings);
+    const run = worker.run({ signal: controller.signal });
+    if (version === 1) {
+      await run;
+      assert.equal(worker.status.recordsWritten, 1n);
+      logs.get(0).push(message(2, 2));
+    } else {
+      await assert.rejects(run, { code: 'KAFKA_RECORD_INVALID', message: /key.*'id'.*after/u });
+      assert.equal(kafka.commits.length, 0);
+      const snapshot = await writer(fileIO).load();
+      assert.equal(
+        snapshot.schema.fields.some((field) => field.name === 'note'),
+        false,
+      );
+      assert.equal(snapshot.sourceOffsets.get('orders\u00000').nextOffset, 1n);
+    }
+  }
 });
 
 for (const format of ['DELTA', 'ICEBERG']) {

@@ -813,6 +813,56 @@ function mergeReferenceShapes(
   return merged;
 }
 
+// These wrapper annotations leave the choice of the physical field to the data branch.
+const nullableAnnotations = new Set([
+  '$schema',
+  '$id',
+  'id',
+  '$anchor',
+  '$comment',
+  '$defs',
+  'definitions',
+  'title',
+  'description',
+  'default',
+  'examples',
+  'deprecated',
+  'readOnly',
+  'writeOnly',
+  'connect.index',
+]);
+
+function nullableShape(
+  source: Record<string, unknown>,
+  expand: (branch: unknown) => unknown,
+): Record<string, unknown> | undefined {
+  const keyword = source['oneOf'] === undefined ? 'anyOf' : 'oneOf';
+  const branches = source[keyword];
+  if (!Array.isArray(branches) || branches.length !== 2) return;
+  const annotations = { ...source };
+  delete annotations[keyword];
+  if (!Object.keys(annotations).every((key) => nullableAnnotations.has(key))) return;
+
+  const shapes = branches.map((branch) => object(expand(branch), 'JSON data branch'));
+  const nil = shapes.findIndex(
+    (shape) =>
+      shape['type'] === 'null' &&
+      Object.keys(shape).every((key) => key === 'type' || nullableAnnotations.has(key)),
+  );
+  if (nil === -1) return;
+  const data = shapes[1 - nil]!;
+  if (
+    typeof data['type'] !== 'string' ||
+    data['type'] === 'null' ||
+    (keyword === 'oneOf' && data['nullable'] === true)
+  )
+    return;
+  // Only the data branch can declare a Connect logical type through its title.
+  // The field description and position come from the surrounding record.
+  delete annotations['title'];
+  return { ...data, ...annotations, nullable: true };
+}
+
 export function resolveJsonSchemaReferences(
   schema: Record<string, unknown>,
   references: readonly JsonSchemaReference[] = [],
@@ -839,34 +889,9 @@ export function resolveJsonSchemaReferences(
     }
     if (typeof input === 'boolean') return input;
     const source = object(input, 'JSON Schema type');
-    // Connect wraps optional records and fields in oneOf. Validation still uses the original schema.
-    const branches = source['oneOf'];
-    if (
-      Array.isArray(branches) &&
-      branches.length === 2 &&
-      Object.keys(source).every((key) => key === 'oneOf' || key === 'connect.index')
-    ) {
-      const nullIndex = branches.findIndex(
-        (branch) =>
-          branch !== null &&
-          typeof branch === 'object' &&
-          branch.type === 'null' &&
-          Object.keys(branch).length === 1,
-      );
-      if (nullIndex !== -1) {
-        const data = object(
-          expand(branches[1 - nullIndex], document, resolving, depth + 1),
-          'JSON data branch',
-        );
-        if (typeof data['type'] === 'string' && data['type'] !== 'null') {
-          return {
-            ...data,
-            nullable: true,
-            ...(source['connect.index'] !== undefined && { 'connect.index': source['connect.index'] }),
-          };
-        }
-      }
-    }
+    // The validator keeps the original alternatives and all their constraints.
+    const nullable = nullableShape(source, (branch) => expand(branch, document, resolving, depth + 1));
+    if (nullable) return nullable;
     const reference = source['$ref'];
     let result: Record<string, unknown> = source;
     if (reference !== undefined) {
@@ -1414,7 +1439,8 @@ export function normalizeJsonValue(value: unknown, input: unknown): unknown {
     if (
       typeof value === 'number' ||
       typeof value === 'bigint' ||
-      (typeof value === 'string' && /^-?\d+(\.\d+)?$/u.test(value))
+      // A base64-encoded two's-complement integer can consist entirely of digits.
+      (connectType !== 'bytes' && typeof value === 'string' && /^-?\d+(\.\d+)?$/u.test(value))
     ) {
       return String(value);
     }
@@ -1472,8 +1498,8 @@ export function normalizeJsonValue(value: unknown, input: unknown): unknown {
   }
   if (type === 'number' && (typeof value === 'bigint' || value instanceof LosslessJsonNumber)) {
     const number = typeof value === 'bigint' ? Number(value) : Number(value.text);
-    const nonZero = typeof value === 'bigint' ? value !== 0n : /[1-9]/u.test(value.text);
-    if (!Number.isFinite(number) || (number === 0 && nonZero)) {
+    const underflow = number === 0 && value instanceof LosslessJsonNumber && exactInteger(value.text) !== 0n;
+    if (!Number.isFinite(number) || underflow) {
       throw new TableflowError(
         'KAFKA_RECORD_INVALID',
         'JSON number is outside the finite Iceberg double range',
@@ -1539,7 +1565,7 @@ export function normalizeJsonRecord(
   return normalized as Record<string, unknown>;
 }
 
-function evolutionType(input: unknown): unknown {
+function evolutionType(input: unknown, root = false): unknown {
   const schema = typeof input === 'string' ? { type: input } : object(input, 'JSON Schema type');
   let type = schema['type'];
   let nullable = schema['nullable'] === true;
@@ -1574,11 +1600,12 @@ function evolutionType(input: unknown): unknown {
   } else if (type === 'object' && typeof schema['additionalProperties'] === 'object') {
     result = { type: 'map', values: evolutionType(schema['additionalProperties']) };
   }
-  return nullable ? ['null', result] : result;
+  // Each materialized row is a record. Its fields retain their own nullability.
+  return nullable && !root ? ['null', result] : result;
 }
 
 export function jsonSchemaForEvolution(schema: Record<string, unknown>): Record<string, unknown> {
-  const normalized = evolutionType(schema);
+  const normalized = evolutionType(schema, true);
   const root =
     typeof normalized === 'object' && normalized !== null
       ? (normalized as Record<string, unknown>)

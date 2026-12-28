@@ -58,8 +58,7 @@ export function keySchema() {
   };
 }
 
-export function registry(latest = 2) {
-  const key = keySchema();
+export function registry(latest = 2, key = keySchema()) {
   return {
     baseUrl: 'http://registry.test',
     async fetch(input) {

@@ -2178,7 +2178,7 @@ test('materializes a scalar JSON key without treating it as a record', async (t)
   assert.equal(materializer.status.recordsWritten, 1n);
 });
 
-test('reports unsupported nullable JSON object key projection', async (t) => {
+test('projects a record key from a nullable JSON object schema', async (t) => {
   const controller = new AbortController();
   const storage = memoryFileIO();
   installKafka(t, {
@@ -2202,11 +2202,12 @@ test('reports unsupported nullable JSON object key projection', async (t) => {
       wireFormat: { key: 'RAW', value: 'RAW' },
     }),
   );
-  await assert.rejects(materializer.run({ signal: controller.signal }), {
-    code: 'SCHEMA_UNSUPPORTED',
-    message: /JSON value schema root must be an object/u,
-  });
-  assert.equal(materializer.status.recordsWritten, 0n);
+  await materializer.run({ signal: controller.signal });
+  assert.equal(materializer.status.recordsWritten, 1n);
+  const metadata = lineActions(storage.files, 0).find((action) => action.metaData).metaData;
+  const key = JSON.parse(metadata.schemaString).fields.find((field) => field.name === 'key_id');
+  assert.equal(key.type, 'string');
+  assert.equal(key.nullable, true);
 });
 
 test('ignores a scalar Avro key schema while materializing the value record', async (t) => {
@@ -2328,23 +2329,44 @@ test('rejects a Protobuf scalar wrapper as a table value', async (t) => {
   assert.equal(kafka.commits.length, 0);
 });
 
-test('reports when a nullable JSON object root cannot be projected for evolution', async (t) => {
+test('projects records across equivalent nullable JSON roots and a new optional field', async (t) => {
   const controller = new AbortController();
-  const kafka = installKafka(t, { controller, batches: [[record()]] });
+  const kafka = installKafka(t, {
+    controller,
+    abortAfterCommits: 2,
+    batches: [
+      [record()],
+      [
+        record({ offset: 1n, value: Buffer.from('{"id":2,"amount":0e+12}') }),
+        record({ offset: 2n, value: Buffer.from('{"id":3,"amount":null}') }),
+      ],
+    ],
+  });
+  const id = { type: 'integer' };
+  const amount = { description: 'Order total', anyOf: [{ type: 'number' }, { type: 'null' }] };
+  const schemas = [
+    { type: ['null', 'object'], properties: { id }, required: ['id'] },
+    {
+      title: 'Order',
+      oneOf: [{ type: 'null' }, { type: 'object', properties: { id, amount }, required: ['id', 'amount'] }],
+    },
+  ];
   installRegistry(t, {
-    latest: jsonLatest({
-      schema: JSON.stringify({
-        type: ['null', 'object'],
-        properties: { id: { type: 'integer' } },
-        required: ['id'],
-      }),
-    }),
+    latest: (_, version) =>
+      jsonLatest({ schema: JSON.stringify(schemas[version - 1]), version, id: version }),
   });
-  const materializer = new TableflowMaterializer(baseConfig(memoryFileIO().io));
-  await assert.rejects(materializer.run({ signal: controller.signal }), {
-    code: 'SCHEMA_UNSUPPORTED',
-    message: /JSON value schema root must be an object/u,
-  });
+  const storage = memoryFileIO();
+  const materializer = new TableflowMaterializer(baseConfig(storage.io));
+  await materializer.run({ signal: controller.signal });
+  assert.equal(materializer.status.recordsWritten, 3n);
+  assert.deepEqual(
+    kafka.commits.map(([commit]) => commit.offset),
+    [1n, 3n],
+  );
+  const metadata = lineActions(storage.files, 2).find((action) => action.metaData).metaData;
+  const fields = JSON.parse(metadata.schemaString).fields;
+  assert.equal(fields.find((field) => field.name === 'id').nullable, false);
+  assert.equal(fields.find((field) => field.name === 'amount').nullable, true);
   assert.equal(kafka.disconnects, 1);
 });
 
