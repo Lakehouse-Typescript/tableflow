@@ -4,6 +4,7 @@ import test from 'node:test';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { defineSchema } from 'iceberg-typescript';
+import { encodeParquet } from 'iceberg-typescript/parquet';
 
 const parquet = createRequire(import.meta.url).resolve('iceberg-typescript/parquet');
 const parquetUrl = pathToFileURL(parquet).href;
@@ -20,8 +21,8 @@ const hooks = registerHooks({
         format: 'module',
         shortCircuit: true,
         source: `export * from ${JSON.stringify(parquetUrl)};
-          import { decodeParquet as decode, encodeParquet as encode } from ${JSON.stringify(parquetUrl)};
-          export function decodeParquet(...args) {
+          import { decodeParquetFile as decode, encodeParquet as encode } from ${JSON.stringify(parquetUrl)};
+          export function decodeParquetFile(...args) {
             return globalThis.tableflowCheckpointRows ?? decode(...args);
           }
           export function encodeParquet(...args) {
@@ -51,9 +52,10 @@ test('rejects corrupt checkpoint rows before recovering a table', async (t) => {
     [{ remove: 'bad' }, /remove action must be an object/u],
     [{ remove: { path: 'file', partitionValues: new Map([[7, 'bad']]) } }, /invalid partition values/u],
   ];
+  const checkpoint = encodeParquet(defineSchema([{ name: 'id', type: 'int', required: true }]), [{ id: 1 }]);
   const fileIO = {
     async read(file) {
-      if (file === path) return new Uint8Array();
+      if (file === path) return checkpoint;
       throw Object.assign(new Error('File not found'), { code: 'ENOENT' });
     },
     async writeIfAbsent() {

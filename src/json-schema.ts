@@ -5,7 +5,7 @@ import { RE2JS } from 're2js';
 import type { FieldDefinition, TypeDefinition } from 'iceberg-typescript';
 import { TableflowError } from './errors.js';
 import { decimalStringFromNumber, exactInteger, LosslessJsonNumber } from './json-number.js';
-import { getRecordValue, setRecordValue } from './record.js';
+import { getRecordValue, isStruct, setRecordValue } from './record.js';
 
 const addFormats = createRequire(import.meta.url)('ajv-formats') as typeof import('ajv-formats').default;
 const requireModule = createRequire(import.meta.url);
@@ -49,6 +49,7 @@ interface ExactDecimal {
 
 interface ExactNumberRules {
   draft4: boolean;
+  integerOnly?: true;
   minimum?: unknown;
   maximum?: unknown;
   exclusiveMinimum?: unknown;
@@ -288,6 +289,7 @@ function exactRulesForSchema(
 
   const type = schema['type'];
   if (type === 'integer' || (Array.isArray(type) && type.includes('integer') && !type.includes('number'))) {
+    if (!hasRules) rules.integerOnly = true;
     rules.integer = true;
     hasRules = true;
   }
@@ -311,6 +313,9 @@ function exactRulesValid(rules: ExactNumberRules, candidate: unknown, raw: unkno
   }
   if (typeof candidate !== 'number') return true;
 
+  if (rules.integerOnly && (typeof raw === 'number' || typeof raw === 'bigint')) {
+    return typeof raw === 'bigint' || Number.isInteger(raw);
+  }
   const value = decimalValue(raw);
   if (value === undefined) return false;
   if (
@@ -357,6 +362,15 @@ function exactRulesValid(rules: ExactNumberRules, candidate: unknown, raw: unkno
 function valueAtInstancePath(value: unknown, instancePath: string): unknown {
   let current = value;
   if (!instancePath) return current;
+  if (
+    typeof current === 'object' &&
+    current !== null &&
+    !Array.isArray(current) &&
+    !instancePath.includes('~') &&
+    instancePath.indexOf('/', 1) < 0
+  ) {
+    return getRecordValue(current as Record<string, unknown>, instancePath.slice(1));
+  }
   for (const segment of instancePath.slice(1).split('/')) {
     const key = segment.replace(/~1/gu, '/').replace(/~0/gu, '~');
     if (Array.isArray(current)) {
@@ -1014,8 +1028,8 @@ function validationValue(value: unknown): { value: unknown; changed: boolean } {
   const source = value as Record<string, unknown>;
   let changed = false;
   let result: Record<string, unknown> | undefined;
-  for (const [key, item] of Object.entries(source)) {
-    const normalized = validationValue(item);
+  for (const key of Object.keys(source)) {
+    const normalized = validationValue(source[key]);
     if (normalized.changed) {
       result ??= { ...source };
       setRecordValue(result, key, normalized.value);
@@ -1380,7 +1394,12 @@ function epochMicros(value: string): bigint {
   return localMicros - BigInt(offsetMinutes) * 60_000_000n;
 }
 
-export function normalizeJsonValue(value: unknown, input: unknown): unknown {
+export function normalizeJsonValue(
+  value: unknown,
+  input: unknown,
+  suppliedOnly = false,
+  deleteKey?: unknown,
+): unknown {
   if (value === null || value === undefined) return value ?? null;
   const schema = typeof input === 'string' ? { type: input } : object(input, 'JSON Schema type');
   let type = schema['type'];
@@ -1523,12 +1542,14 @@ export function normalizeJsonValue(value: unknown, input: unknown): unknown {
     }
     return number;
   }
-  if (type === 'object' && typeof value === 'object' && value !== null && !Array.isArray(value)) {
-    const row = value as Record<string, unknown>;
+  if (type === 'object' && isStruct(value)) {
+    const row = value;
     const properties = schema['properties'];
     if (typeof properties === 'object' && properties !== null && !Array.isArray(properties)) {
-      const declared = new Set(Object.keys(properties as Record<string, unknown>));
-      const unrepresented = Object.keys(row).find((name) => !declared.has(name));
+      // A before image may carry old non-key columns outside the current projection.
+      const key = isStruct(deleteKey) ? deleteKey : undefined;
+      const supplied = key ? Object.keys(key).filter((name) => Object.hasOwn(row, name)) : Object.keys(row);
+      const unrepresented = supplied.find((name) => !Object.hasOwn(properties, name));
       if (unrepresented !== undefined) {
         throw new TableflowError(
           'KAFKA_RECORD_INVALID',
@@ -1536,16 +1557,22 @@ export function normalizeJsonValue(value: unknown, input: unknown): unknown {
         );
       }
       const output: Record<string, unknown> = {};
-      for (const [name, child] of Object.entries(properties)) {
-        setRecordValue(output, name, normalizeJsonValue(getRecordValue(row, name), child));
+      for (const name of suppliedOnly ? supplied : Object.keys(properties)) {
+        const child = (properties as Record<string, unknown>)[name];
+        setRecordValue(
+          output,
+          name,
+          normalizeJsonValue(getRecordValue(row, name), child, suppliedOnly, key?.[name]),
+        );
       }
       return output;
     }
     const additional = schema['additionalProperties'];
     if (additional && typeof additional === 'object' && !Array.isArray(additional)) {
-      return Object.fromEntries(
-        Object.entries(row).map(([name, item]) => [name, normalizeJsonValue(item, additional)]),
+      const entries = Object.entries(row).map(
+        ([name, item]) => [name, normalizeJsonValue(item, additional)] as const,
       );
+      return suppliedOnly ? new Map(entries) : Object.fromEntries(entries);
     }
   }
   if (type === 'array' && Array.isArray(value)) {
@@ -1557,8 +1584,9 @@ export function normalizeJsonValue(value: unknown, input: unknown): unknown {
 export function normalizeJsonRecord(
   value: unknown,
   schema: Record<string, unknown>,
+  suppliedOnly = false,
 ): Record<string, unknown> {
-  const normalized = normalizeJsonValue(value, schema);
+  const normalized = normalizeJsonValue(value, schema, suppliedOnly);
   if (typeof normalized !== 'object' || normalized === null || Array.isArray(normalized)) {
     throw new TableflowError('KAFKA_RECORD_INVALID', 'JSON value must decode to an object');
   }

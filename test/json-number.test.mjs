@@ -45,10 +45,58 @@ test('preserves large integers and decimal lexemes while scanning JSON', () => {
   assert.equal(defaultParsed.big.text, '1e1001');
 });
 
-test('rejects numeric object member names before replacing number tokens', () => {
+test('rejects numeric object member names in both number modes', () => {
   for (const text of ['{1.2:3}', '{9007199254740993 : 2}', '{"nested":{1e-3:4}}']) {
     assert.throws(() => parseLosslessJson(text), SyntaxError);
     assert.throws(() => parseLosslessJson(text, { preserveNumberLexemes: true }), SyntaxError);
   }
   assert.equal(parseLosslessJson('{"1.2":3}')['1.2'], 3);
+});
+
+test('preserves the source token through overflow, underflow and integer rounding', () => {
+  const raw =
+    '[-0,-9007199254740993,9007199254740993.0,9.007199254740993E+15,1e-400,1e400,1.00000000000000001]';
+  const [zero, negative, decimal, exponent, small, large, fractional] = parseLosslessJson(raw);
+  assert.equal(zero, -0);
+  assert.equal(negative, -9007199254740993n);
+  assert.equal(decimal, 9007199254740993n);
+  assert.equal(exponent, decimal);
+  assert.equal(small.text, '1e-400');
+  assert.equal(large, 10n ** 400n);
+  assert.equal(fractional.text, '1.00000000000000001');
+  const preserved = parseLosslessJson(raw, { preserveNumberLexemes: true });
+  assert.deepEqual(
+    preserved.slice(2).map((value) => value.text),
+    raw.slice(1, -1).split(',').slice(2),
+  );
+  assert.equal(parseLosslessJson('9007199254740991'), Number.MAX_SAFE_INTEGER);
+  assert.equal(parseLosslessJson('-0.00e-9', { preserveNumberLexemes: true }).text, '-0.00e-9');
+});
+
+test('checks decoded field names within each JSON object before mapping numbers', () => {
+  for (const preserveNumberLexemes of [false, true]) {
+    const parse = (text) => parseLosslessJson(text, { preserveNumberLexemes });
+    for (const text of [
+      '{"op":"u","op":"d"}',
+      '{"before":{"id":9007199254740993,"\\u0069d":2}}',
+      '[{"amount":1.230,"amount":1.23e2}]',
+      '{"":{"x":1},"":0}',
+      '{"__proto__":null,"__proto__":null}',
+    ]) {
+      assert.throws(() => parse(text), { name: 'SyntaxError', message: /duplicate JSON field/iu });
+    }
+    const parsed = parse(
+      '{"":"a:b","rows":[{"id":9007199254740993,"amount":1.230},{"id":2,"amount":1.25e-2}],"a\\":b":{}}',
+    );
+    assert.equal(parsed[''], 'a:b');
+    assert.deepEqual(parsed['a":b'], {});
+    assert.deepEqual(
+      parsed.rows.map((row) => row.id),
+      [9007199254740993n, 2],
+    );
+    assert.deepEqual(
+      parsed.rows.map((row) => row.amount.text),
+      ['1.230', '1.25e-2'],
+    );
+  }
 });

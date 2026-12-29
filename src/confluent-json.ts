@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { decodeConfluentFrame } from './confluent-frame.js';
 import { compileJsonSchemaValidator } from './json-schema.js';
 import type { JsonSchemaValidator } from './json-schema.js';
@@ -19,93 +18,58 @@ export interface LosslessJsonOptions {
   preserveNumberLexemes?: boolean;
 }
 
+class DuplicateFieldError extends SyntaxError {}
+
+const utf8 = new TextDecoder('utf-8', { fatal: true });
+
 function decodeUtf8(input: Uint8Array): string {
   try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(input);
+    return utf8.decode(input);
   } catch (cause) {
     throw new TableflowError('KAFKA_RECORD_INVALID', 'Kafka JSON is not valid UTF-8', { cause });
   }
 }
 
+function jsonNumber(value: number, token: string, preserve: boolean): number | bigint | LosslessJsonNumber {
+  if (!/[.eE]/u.test(token)) return Number.isSafeInteger(value) ? value : BigInt(token);
+  if (preserve) return new LosslessJsonNumber(token);
+  const integer = exactInteger(token);
+  if (integer === undefined) return new LosslessJsonNumber(token);
+  return Number.isSafeInteger(value) ? value : integer;
+}
+
 export function parseLosslessJson(text: string, options: LosslessJsonOptions = {}): unknown {
-  const marker = `\u0000tableflow-number-${randomUUID()}-`;
-  const numbers = new Map<string, bigint | LosslessJsonNumber>();
-  const numberPattern = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/uy;
-  const output: string[] = [];
-  let offset = 0;
-  let segmentStart = 0;
-  let integerIndex = 0;
-  while (offset < text.length) {
-    const character = text[offset]!;
-    if (character === '"') {
-      offset += 1;
-      while (offset < text.length) {
-        if (text[offset] === '\\') {
-          offset += 2;
-        } else if (text[offset] === '"') {
-          offset += 1;
-          break;
-        } else {
-          offset += 1;
-        }
-      }
-      continue;
-    }
-    if (character === '-' || (character >= '0' && character <= '9')) {
-      numberPattern.lastIndex = offset;
-      const match = numberPattern.exec(text);
-      if (match) {
-        const token = match[0];
-        // A number cannot be an object member name. Replacing it with a
-        // quoted placeholder would otherwise turn invalid JSON into valid JSON.
-        let following = offset + token.length;
-        while (following < text.length && /[ \t\r\n]/u.test(text[following]!)) following += 1;
-        if (text[following] === ':') throw new SyntaxError('JSON object member names must be strings');
-        const integer =
-          options.preserveNumberLexemes && /[.eE]/u.test(token) ? undefined : exactInteger(token);
-        if (
-          integer !== undefined &&
-          (integer > BigInt(Number.MAX_SAFE_INTEGER) || integer < BigInt(Number.MIN_SAFE_INTEGER))
-        ) {
-          const replacement = `${marker}${integerIndex}`;
-          numbers.set(replacement, integer);
-          output.push(text.slice(segmentStart, offset), JSON.stringify(replacement));
-          offset += token.length;
-          segmentStart = offset;
-          integerIndex += 1;
-          continue;
-        }
-        if (integer === undefined) {
-          const replacement = `${marker}${integerIndex}`;
-          numbers.set(replacement, new LosslessJsonNumber(token));
-          output.push(text.slice(segmentStart, offset), JSON.stringify(replacement));
-          offset += token.length;
-          segmentStart = offset;
-          integerIndex += 1;
-          continue;
-        }
-        offset += token.length;
-        continue;
-      }
-    }
-    offset += 1;
+  // Node 22 gives the reviver the original numeric token, even when its
+  // binary64 conversion rounded or overflowed. Plain short integers need no reviver.
+  const parsed: unknown = /\d[.eE]|\d{16}/u.test(text)
+    ? JSON.parse(text, (_key, value: unknown, context?: { source?: string }) => {
+        if (typeof value !== 'number') return value;
+        if (!context?.source) throw new SyntaxError('Expected the original JSON number token');
+        return jsonNumber(value, context.source, options.preserveNumberLexemes === true);
+      })
+    : JSON.parse(text);
+
+  if (!text.includes(',')) return parsed;
+  // Every field has one unquoted colon. Parsing collapses repeated names,
+  // including escaped spellings, so a duplicate leaves an unmatched colon.
+  let fields = 0;
+  let quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '\\') i++;
+    else if (text[i] === '"') quoted = !quoted;
+    else if (!quoted && text[i] === ':') fields++;
   }
-  output.push(text.slice(segmentStart));
-  const parsed = JSON.parse(output.join(''), (_key, value: unknown) =>
-    typeof value === 'string' ? (numbers.get(value) ?? value) : value,
-  ) as unknown;
+  if (fields < 2) return parsed;
+
   const pending = [parsed];
-  while (pending.length > 0) {
-    const value = pending.pop();
-    if (typeof value === 'number' && !Number.isFinite(value)) {
-      throw new SyntaxError('JSON number is outside the finite numeric range');
-    }
-    if (Array.isArray(value)) {
-      for (const child of value) pending.push(child);
-    } else if (typeof value === 'object' && value !== null) {
-      for (const child of Object.values(value)) pending.push(child);
-    }
+  while (pending.length) {
+    const node = pending.pop();
+    if (!node || typeof node !== 'object' || node instanceof LosslessJsonNumber) continue;
+    const children = Array.isArray(node) ? node : Object.values(node);
+    if (!Array.isArray(node)) fields -= children.length;
+    for (const child of children) if (child && typeof child === 'object') pending.push(child);
   }
+  if (fields) throw new DuplicateFieldError('Duplicate JSON field');
   return parsed;
 }
 
@@ -114,6 +78,9 @@ export function decodeJsonPayload(input: Uint8Array): unknown {
     return parseLosslessJson(decodeUtf8(input), { preserveNumberLexemes: true });
   } catch (cause) {
     if (cause instanceof TableflowError) throw cause;
+    if (cause instanceof DuplicateFieldError) {
+      throw new TableflowError('KAFKA_RECORD_INVALID', cause.message, { cause });
+    }
     throw new TableflowError('KAFKA_RECORD_INVALID', 'Kafka value is not valid JSON', { cause });
   }
 }

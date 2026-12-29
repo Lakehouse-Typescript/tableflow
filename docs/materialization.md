@@ -16,6 +16,11 @@ types, required properties, enumerations, numeric and string constraints, and
 standard formats. JSON `date` values map to Iceberg dates, and `date-time`
 values map to microsecond timestamps.
 
+Use each field name once per JSON object. The same name can appear in separate
+objects, such as `before.id` and `after.id`. Tableflow checks decoded names,
+including Unicode escapes, and routes duplicates through `recordFailureStrategy`.
+The default `FAIL` keeps the last committed checkpoint for a corrected retry.
+
 For a nullable JSON field, use `"type": ["string", "null"]` or pair one
 typed branch with `{"type": "null"}` in `anyOf` or `oneOf`. Tableflow applies
 the same mapping to nested records, list elements and map values. A required
@@ -43,8 +48,14 @@ the Decimal logical type with the precision and scale alone.
 For keys, `AUTO` decodes Confluent-framed keys and keeps unframed keys as bytes.
 Set `wireFormat.key` to `RAW` to decode raw keys with the latest key subject
 schema. Decoded Avro, Protobuf, and JSON object key fields are added to each
-row. The original Kafka key is also stored as base64 in `cflt_key`, including
-scalar keys.
+row. The key supplies omitted JSON fields and absent Protobuf fields with
+explicit presence, including children of a shared struct. For example, a key
+with `identity.tenant` and a value with `identity.name` supply both fields.
+An explicit JSON or Avro `null`, a Protobuf scalar with an implicit default,
+and an empty collection each supply a value. Lists and maps stay intact.
+The original Kafka key is also stored as base64 in `cflt_key`, including
+scalar keys. A configured key decoder validates empty bytes on upserts and
+tombstones too. For opaque keys, empty bytes identify the base64 key `""`.
 
 Nullable Avro fields and optional JSON or Protobuf fields become optional table
 fields. New nullable top-level value fields with a null default are added
@@ -59,8 +70,12 @@ Protobuf field number changes.
 
 ## APPEND and UPSERT
 
-`APPEND` writes a new row for each record with a value. It skips Kafka
-tombstones, which carry a null value.
+`APPEND` writes a new row for each record with a value. A null Kafka key
+leaves key-only columns and `cflt_key` null. The value can still supply shared
+columns. An inline key schema defines these columns from the first row.
+After a restart, Tableflow can also recover a matching registered key schema
+from the key subject, including Protobuf schemas with one top-level message.
+It skips Kafka tombstones, which carry a null value.
 
 `UPSERT` keeps the latest value for each Kafka topic, partition, and key. It
 requires a Kafka key. A tombstone removes the row for that key and partition.
@@ -68,6 +83,10 @@ When a batch contains several updates for the same key, Tableflow applies the
 latest record in that batch. Iceberg applies batch updates and tombstones in one
 table commit. Delta groups UPSERT output into bounded files by a stable key
 bucket. It uses bucket tags and file statistics to select files for updates.
+If a file's partition bounds are ambiguous, Delta reads the file to find matches.
+For a large tagged file with only pending deletes, a range-capable storage
+adapter reads the key and partition columns first. A matching delete triggers
+a full read to preserve the other rows.
 For files with a v1 bucket tag and up to 10,000 rows, a scan can avoid
 rewriting the file when no key and partition match. Delta keeps full files
 in place and packs smaller files with incoming rows for the same bucket.
@@ -89,6 +108,9 @@ batches reduce the number of rewrites for both Iceberg and Delta.
 Delta materialization checks the active protocol, table properties, and field
 metadata before each write. UPSERT honors the table's `delta.appendOnly`
 setting, and writes proceed when the table metadata fits the writer profile.
+Tableflow reads unmapped Delta files and checkpoints by column name, including
+nested fields. This keeps keys and values aligned when compaction reorders
+Parquet columns or assigns new field IDs. Use unique names within each struct.
 A table may list features such as `appendOnly`, `invariants`,
 `checkConstraints`, `changeDataFeed`, `generatedColumns`, `columnMapping`, or
 `identityColumns` as long as its properties and columns leave them unused.
@@ -147,7 +169,9 @@ Keep the Kafka key bytes and partition stable for each row. Use an old-key
 delete and a new-key create when a primary key changes. For both JSON and
 Avro, Tableflow compares decoded key fields with the after image on writes
 and the supplied before image on deletes. It compares shared fields using
-their Iceberg types. A partial before image can contain just the key.
+their Iceberg types. Within a struct, Tableflow compares the children present
+in both records, including explicit nulls. A partial before image can supply
+just one nested key field. Binary fields match by byte content across formats.
 A conflict follows `recordFailureStrategy`.
 With `SKIP` or `DEAD_LETTER`, the last valid change for that key still applies.
 Each Kafka tombstone is a separate delete by key. Opaque keys identify
@@ -196,6 +220,11 @@ For older Delta commits, recovery can read offsets from table metadata or the
 matching JSON commit. Retain the matching JSON commit until a newer checkpoint
 contains the transaction offsets.
 
+Each saved offset list identifies one next offset per topic and partition.
+Tableflow checks field names and exact partition numbers before it seeks.
+If the checkpoint needs repair, restore the verified positions for that
+table version and restart the materializer.
+
 Delta materialization targets the classic V1-compatible protocol profile, with
 `timestampNtz` support. It writes a V1 Parquet checkpoint every ten versions and
 loads complete checkpoints followed by later JSON commits. Checkpoint write
@@ -221,8 +250,9 @@ root; retain both markers when moving or copying a Delta location. The cluster
 marker preserves the source binding when a Delta restore returns to metadata
 created before Tableflow recorded the cluster ID.
 
-On each consumer assignment, Tableflow seeks every partition to its active
-table checkpoint before fetching records. The active Iceberg snapshot or Delta
+On reassignment, Tableflow refreshes the active table checkpoint and seeks
+both newly assigned and retained partitions. This also restores idle partitions
+when the table moves back to an earlier offset. The active Iceberg snapshot or Delta
 version remains the source of truth after a rollback or restart. Each commit
 also saves the starting offsets of assigned partitions still waiting for
 their first record, so an idle partition resumes where it began. If a tombstone
@@ -238,6 +268,9 @@ missing, Tableflow reports the restored version so you can recover the offsets
 before processing continues.
 Use `RESTORE TO VERSION AS OF` for automatic Delta checkpoint recovery.
 Timestamp restores also need a target version in the Delta commit history.
+When replay reaches the same Kafka offset as the earlier run, Tableflow saves
+that progress again. A restart picks up at the next record. Idle partitions
+keep their restored positions through schema updates and Parquet checkpoints.
 
 Use one stable Kafka cluster and topic for each output table. An Iceberg table
 and Delta location keep their saved Kafka offsets paired with that source.
@@ -300,6 +333,17 @@ After a rebalance, the table checkpoint preserves progress until a later Kafka
 offset commit catches up.
 Unknown commit and file-write results stop automatic retries. Review the
 checkpoint and storage state before restarting the worker.
+
+Delta checks the retained table creation, last materializer commit and current
+head while looking for the next version. After staging data it verifies the
+predecessor again before publication. A repeated batch uses the latest table
+offsets so a later RESTORE can bring records back into the replay.
+After log cleanup, the writer can resume from a newer complete checkpoint.
+If the commit response is lost, the writer compares the saved entry with the
+proposed commit and finishes any due Parquet checkpoint on an exact match.
+When verification needs another attempt, confirm storage access and restart
+the worker. Concurrent appends to independent partitions can reuse an uploaded
+Parquet file while its schema and the table identity stay the same.
 
 Use `getTableflowErrorCode` from `tableflow/errors` to read a typed
 materialization error code across package boundaries.

@@ -795,6 +795,131 @@ test('projects historical JSON records through compatible nested schema versions
   assert.ok(metadata);
 });
 
+function replayRegistry(t, { compatible = true, advance = false } = {}) {
+  const schemas = new Map();
+  const versions = new Map();
+  const subjects = new Map();
+  const subjectVersions = new Map();
+  for (const role of ['key', 'value']) {
+    const subject = 'orders-' + role;
+    const properties = role === 'key' ? { region: { type: 'string' } } : { id: { type: 'integer' } };
+    subjectVersions.set(subject, [1, 2, 3, 4, 5]);
+    for (let version = 1; version <= 5; version++) {
+      const id = role === 'key' ? version + 10 : version;
+      if (role === 'value' && version > 1) {
+        properties['field' + version] = { type: ['null', 'string'], default: null };
+      }
+      const schema = {
+        subject,
+        id,
+        version,
+        schemaType: 'JSON',
+        schema: JSON.stringify({ type: 'object', properties, title: 'revision ' + version }),
+      };
+      schemas.set(id, schema);
+      versions.set(id, [{ subject, version }]);
+      subjects.set(subject + ':' + version, schema);
+    }
+  }
+  let first = true;
+  const registry = installRegistry(t, {
+    schemas,
+    versions,
+    subjects,
+    subjectVersions,
+    compatible,
+    latest(subject) {
+      const latest = subject === 'orders-value' && advance && first ? 3 : 5;
+      first = false;
+      subjectVersions.set(subject, [1, 2, 3, 4, 5].slice(0, latest));
+      return subjects.get(subject + ':' + latest);
+    },
+  });
+  const frame = (id, data) =>
+    Buffer.concat([Buffer.from([0, 0, 0, 0, id]), Buffer.from(JSON.stringify(data))]);
+  const { io } = memoryFileIO();
+  const run = (order, { start = 0, nullKey = false } = {}) => {
+    const controller = new AbortController();
+    const batch = order.map((version, offset) =>
+      record({
+        offset: start + offset,
+        key: nullKey ? null : frame(10 + version, { region: 'west' }),
+        value: frame(version, { id: start + offset }),
+      }),
+    );
+    const kafka = installKafka(t, { controller, batches: [batch] });
+    const worker = new TableflowMaterializer(
+      baseConfig(io, { wireFormat: { value: 'CONFLUENT', key: 'CONFLUENT' } }),
+    );
+    return { kafka, worker, done: worker.run({ signal: controller.signal }) };
+  };
+  return { registry, run };
+}
+
+test('a restart can recover a null key and an older value schema in the same row', async (t) => {
+  const { run } = replayRegistry(t);
+  await run([5]).done;
+  const { worker, kafka, done } = run([1], { start: 1, nullKey: true });
+  await done;
+  assert.equal(worker.status.recordsWritten, 1n);
+  assert.equal(kafka.commits[0][0].offset, 2n);
+});
+
+test('reuses compatible history only within one subject and checks every intervening transition', async (t) => {
+  for (const order of [
+    [1, 2, 3, 4, 5],
+    [4, 3, 2, 1, 5],
+    [2, 5, 1, 3, 4],
+  ]) {
+    await t.test(order.join(','), async (t) => {
+      const { registry, run } = replayRegistry(t);
+      const { worker, done } = run(order);
+      await done;
+      assert.equal(worker.status.recordsWritten, 5n);
+      assert.deepEqual(registry.subjectVersionCalls, ['orders-value', 'orders-key']);
+      for (const subject of ['orders-value', 'orders-key']) {
+        const calls = registry.compatibilityCalls.filter(([name]) => name === subject);
+        assert.deepEqual(calls.map(([, version]) => version).sort(), [1, 2, 3, 4]);
+        for (const [, version, candidate] of calls) {
+          assert.equal(candidate.subject, subject);
+          assert.equal(candidate.version, version + 1);
+        }
+        if (order[0] === 1) {
+          assert.deepEqual(
+            registry.subjectCalls.filter(([name]) => name === subject).map(([, version]) => version),
+            [2, 3, 4],
+          );
+        }
+      }
+    });
+  }
+});
+
+test('refreshes the verified range when a newer record advances the latest version within a batch', async (t) => {
+  const { registry, run } = replayRegistry(t, { advance: true });
+  const { worker, done } = run([1, 4, 2, 5]);
+  await done;
+  assert.equal(worker.status.recordsWritten, 4n);
+  assert.deepEqual(registry.subjectVersionCalls, ['orders-value', 'orders-key', 'orders-value']);
+  assert.deepEqual(
+    registry.compatibilityCalls.filter(([name]) => name === 'orders-value').map(([, version]) => version),
+    [1, 2, 3, 4],
+  );
+});
+
+test('a rejected future transition remains fatal when its record arrives later in the batch', async (t) => {
+  for (const rejected of ['orders-key', 'orders-value']) {
+    await t.test(rejected, async (t) => {
+      const { run } = replayRegistry(t, {
+        compatible: (subject, previous) => subject !== rejected || previous !== 3,
+      });
+      const { kafka, done } = run([1, 4]);
+      await assert.rejects(done, { code: 'SCHEMA_EVOLUTION_REQUIRED', message: /rejected version 4/u });
+      assert.deepEqual(kafka.commits, []);
+    });
+  }
+});
+
 test('stops an observed evolution when the registry rejects it', async (t) => {
   const old = {
     schema: '{"type":"object","properties":{"id":{"type":"integer"}}}',

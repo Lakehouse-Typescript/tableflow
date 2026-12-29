@@ -192,6 +192,170 @@ function icebergConfig(kafka = {}) {
 
 const log = (count, base = 0) => Array.from({ length: count }, (_, index) => ({ id: base + index }));
 
+test('an ambiguous Iceberg checkpoint stops before seeking and resumes from the repaired offset', async (t) => {
+  const warehouse = icebergWarehouse(t);
+  const table = warehouse.recreate();
+  await warehouse.commit([row(0, 0, 0)], { 0: 1 });
+  const summary = table.metadata.snapshots[0].summary;
+  const saved = summary['tableflow.kafka.offsets'];
+  const committed = new Map([[0, 3n]]);
+  const run = () => {
+    const controller = new AbortController();
+    const kafka = installPartitionedKafka(t, {
+      logs: new Map([[0, log(3)]]),
+      assignment: [0],
+      committed,
+      controller,
+    });
+    const worker = new TableflowMaterializer(icebergConfig());
+    return { kafka, done: worker.run({ signal: controller.signal }) };
+  };
+  for (const encoded of [
+    '[{"topic":"orders","partition":0,"nextOffset":"1","next\\u004fffset":"3"}]',
+    '[{"topic":"orders","partition":1e-400,"nextOffset":"3"}]',
+  ]) {
+    summary['tableflow.kafka.offsets'] = encoded;
+    const { kafka, done } = run();
+    await assert.rejects(done, { code: 'KAFKA_RECORD_INVALID' });
+    assert.deepEqual(kafka.seeks, []);
+    assert.deepEqual(kafka.commits, []);
+    assert.deepEqual(warehouse.coordinates(), ['0:0']);
+  }
+  summary['tableflow.kafka.offsets'] = saved;
+  const { kafka, done } = run();
+  await done;
+  assert.deepEqual(kafka.seeks[0], { partition: 0, offset: 1n });
+  assert.deepEqual(warehouse.coordinates(), ['0:0', '0:1', '0:2']);
+});
+
+test('after Delta RESTORE a new worker resumes both replayed and newly added partitions', async (t) => {
+  const fileIO = memoryFileIO();
+  const initial = writer(fileIO);
+  await initial.ensureSchema(rowSchema);
+  await initial.append([row(0, 0, 0)], offsets({ 0: 1 }));
+  const second = await initial.append([row(0, 1, 1), row(1, 0, 100)], offsets({ 0: 2, 1: 1 }));
+  const restore = [
+    { commitInfo: { operation: 'RESTORE', operationParameters: { version: '1' } } },
+    { remove: { path: second.activeFiles[1].path, dataChange: true } },
+  ];
+  await fileIO.write(
+    location + '/_delta_log/00000000000000000003.json',
+    Buffer.from(restore.map((action) => JSON.stringify(action)).join('\n') + '\n'),
+  );
+  const committed = new Map([
+    [0, 2n],
+    [1, 1n],
+  ]);
+  const logs = new Map([
+    [0, log(2)],
+    [1, log(1, 100)],
+  ]);
+  async function run(assignment) {
+    const controller = new AbortController();
+    const kafka = installPartitionedKafka(t, { logs, assignment, committed, controller });
+    const worker = new TableflowMaterializer(config(fileIO));
+    await worker.run({ signal: controller.signal });
+    t.mock.restoreAll();
+    assert.equal(worker.status.recordsWritten, 1n);
+    return kafka.seeks.slice(0, assignment.length);
+  }
+  assert.deepEqual(await run([0]), [{ partition: 0, offset: 1n }]);
+  assert.deepEqual(await run([0, 1]), [
+    { partition: 0, offset: 2n },
+    { partition: 1, offset: 0n },
+  ]);
+  assert.deepEqual(await tableCoordinates(fileIO), ['0:0', '0:1', '1:0']);
+});
+
+for (const assignment of ['initial assignment', 'reassignment']) {
+  test(
+    assignment + ' replays idle Delta partitions after a restore without a new Kafka record',
+    async (t) => {
+      const fileIO = memoryFileIO();
+      const original = writer(fileIO);
+      await original.ensureSchema(rowSchema);
+      await original.append([row(0, 0, 0)], offsets({ 0: 1 }));
+      const current = await original.append([row(0, 1, 1), row(1, 0, 100)], offsets({ 0: 2, 1: 1 }));
+      const controller = new AbortController();
+      const kafka = installPartitionedKafka(t, {
+        logs: new Map([
+          [0, log(2)],
+          [1, log(1, 100)],
+        ]),
+        assignment: [0, 1],
+        committed: new Map([
+          [0, 2n],
+          [1, 1n],
+        ]),
+        controller,
+        idlePolls: 2,
+        async beforePoll(poll) {
+          if (poll !== (assignment === 'initial assignment' ? 1 : 2)) return;
+          const restore = [
+            { commitInfo: { operation: 'RESTORE', operationParameters: { version: '1' } } },
+            { remove: { path: current.activeFiles[1].path, dataChange: true } },
+          ];
+          await fileIO.write(
+            location + '/_delta_log/00000000000000000003.json',
+            Buffer.from(restore.map((action) => JSON.stringify(action)).join('\n') + '\n'),
+          );
+          if (assignment === 'reassignment') {
+            await kafka.reassign([1], { immediately: true });
+            await kafka.reassign([0, 1]);
+          }
+        },
+      });
+      const worker = new TableflowMaterializer(config(fileIO));
+      await worker.run({ signal: controller.signal });
+      assert.equal(worker.status.recordsWritten, 2n);
+      assert.ok(kafka.seeks.some(({ partition, offset }) => partition === 0 && offset === 1n));
+      assert.ok(kafka.seeks.some(({ partition, offset }) => partition === 1 && offset === 0n));
+      assert.deepEqual(await tableCoordinates(fileIO), ['0:0', '0:1', '1:0']);
+      assert.deepEqual((await writer(fileIO).load()).sourceOffsets, offsets({ 0: 2, 1: 1 }));
+    },
+  );
+}
+
+test('a partial seek retries both retained and new Iceberg partitions after an idle rollback', async (t) => {
+  const warehouse = icebergWarehouse(t);
+  const table = warehouse.recreate();
+  await warehouse.commit([row(0, 0, 0)], { 0: 1, 1: 0 });
+  await warehouse.commit([row(0, 1, 1), row(1, 0, 100)], { 0: 2, 1: 1 });
+  const controller = new AbortController();
+  let failed = false;
+  const kafka = installPartitionedKafka(t, {
+    logs: new Map([
+      [0, log(2)],
+      [1, log(1, 100)],
+    ]),
+    assignment: [0],
+    committed: new Map([
+      [0, 2n],
+      [1, 1n],
+    ]),
+    controller,
+    idlePolls: 2,
+    async beforePoll(poll) {
+      if (poll !== 2) return;
+      table.rows.splice(1);
+      table.metadata['current-snapshot-id'] = 1;
+      await kafka.reassign([0, 1]);
+    },
+    beforeSeek(partition, offset) {
+      if (!failed && partition === 1 && offset === 0n) {
+        failed = true;
+        throw Object.assign(new Error('position unavailable'), { code: 'ECONNRESET' });
+      }
+    },
+  });
+  const worker = new TableflowMaterializer(icebergConfig());
+  await worker.run({ signal: controller.signal });
+  assert.equal(failed, true);
+  assert.equal(worker.status.recordsWritten, 2n);
+  assert.deepEqual(warehouse.coordinates(), ['0:0', '0:1', '1:0']);
+  assert.deepEqual(warehouse.checkpoint(), { 0: '2', 1: '1' });
+});
+
 test('takes over a partition that another worker advanced after the last refresh', async (t) => {
   const fileIO = memoryFileIO();
   const other = writer(fileIO);
@@ -271,7 +435,7 @@ test('keeps the starting position of a partition that had no records in the firs
 
 test('repeats the first commit from the starting position after a rebalance', async (t) => {
   const fileIO = memoryFileIO();
-  const { writeIfAbsent } = fileIO;
+  const { write } = fileIO;
   const logs = new Map([
     [0, log(3)],
     [1, []],
@@ -287,19 +451,68 @@ test('repeats the first commit from the starting position after a rebalance', as
       if (poll === 2) logs.get(0).push({ id: 3 });
     },
   });
-  // Creating the table succeeds, then the group rebalances before the first data commit.
-  fileIO.writeIfAbsent = async (path, bytes) => {
-    if (path.endsWith('/00000000000000000001.json') && failures++ === 0) {
+  // The group rebalances during staging, before the first data commit can be published.
+  fileIO.write = async (path, bytes) => {
+    if (path.endsWith('.parquet') && failures++ === 0) {
       await kafka.reassign([0], { immediately: true });
       throw Object.assign(new Error('storage unavailable'), { code: 'ECONNRESET' });
     }
-    return writeIfAbsent(path, bytes);
+    return write(path, bytes);
   };
   await new TableflowMaterializer(config(fileIO, { kafka: { autoOffsetReset: 'latest' } })).run({
     signal: controller.signal,
   });
   assert.ok(failures > 1);
   assert.deepEqual(await tableCoordinates(fileIO), ['0:3']);
+});
+
+test('an uncertain first Delta commit stops the worker and a restart seeks its saved offset', async (t) => {
+  const fileIO = memoryFileIO();
+  const { writeIfAbsent, read } = fileIO;
+  const logs = new Map([[0, log(3)]]);
+  const controller = new AbortController();
+  const kafka = installPartitionedKafka(t, {
+    logs,
+    assignment: [0],
+    controller,
+    idlePolls: 2,
+    beforePoll(poll) {
+      if (poll === 2) logs.get(0).push({ id: 3 });
+    },
+  });
+  const firstCommit = location + '/_delta_log/00000000000000000001.json';
+  let attempts = 0;
+  fileIO.writeIfAbsent = async (path, bytes) => {
+    const created = await writeIfAbsent(path, bytes);
+    if (path === firstCommit && ++attempts === 1)
+      throw Object.assign(new Error('response lost'), { code: 'ECONNRESET' });
+    return created;
+  };
+  fileIO.read = async (path) => {
+    if (attempts && path === firstCommit)
+      throw Object.assign(new Error('commit temporarily hidden'), { code: 'ENOENT' });
+    return read(path);
+  };
+  const options = config(fileIO, { kafka: { autoOffsetReset: 'latest' } });
+  const first = new TableflowMaterializer(options);
+  await assert.rejects(first.run({ signal: controller.signal }), (error) => {
+    assert.equal(error.cause.deltaCode, 'COMMIT_STATE_UNKNOWN');
+    return true;
+  });
+  assert.equal(first.status.state, 'failed');
+  assert.equal(attempts, 1);
+  assert.deepEqual(kafka.commits, []);
+  t.mock.restoreAll();
+  fileIO.read = read;
+  fileIO.writeIfAbsent = writeIfAbsent;
+  assert.deepEqual(await tableCoordinates(fileIO), ['0:3']);
+  logs.get(0).push({ id: 4 });
+  const restarted = new AbortController();
+  const next = installPartitionedKafka(t, { logs, assignment: [0], controller: restarted });
+  await new TableflowMaterializer(options).run({ signal: restarted.signal });
+  assert.ok(next.seeks.some(({ partition, offset }) => partition === 0 && offset === 4n));
+  assert.deepEqual(await tableCoordinates(fileIO), ['0:3', '0:4']);
+  assert.equal(next.committed.get(0), 5n);
 });
 
 test('reloads idle partitions from the beginning after an Iceberg table is recreated', async (t) => {
@@ -843,6 +1056,305 @@ const jsonSources = {
   value: { type: 'JSON', schema: jsonSchema },
 };
 
+for (const mode of ['APPEND', 'UPSERT', 'DEBEZIUM']) {
+  test(mode + ' keeps a decoded key when the JSON value omits its optional column', async (t) => {
+    const fileIO = memoryFileIO();
+    const controller = new AbortController();
+    const key = Buffer.from('{"id":9007199254740993}');
+    const record = (value) => () => ({
+      key,
+      value: Buffer.from(JSON.stringify(mode === 'DEBEZIUM' ? { op: 'u', after: value } : value)),
+    });
+    const logs = new Map([
+      [0, [record({ note: 'first' })]],
+      [1, [record({ note: 'second' })]],
+      [2, [record({ note: 'explicit', id: null })]],
+    ]);
+    const kafka = installPartitionedKafka(t, { logs, assignment: [0, 1, 2], controller });
+    const sourceSchemas = {
+      key: jsonSources.key,
+      value: {
+        type: 'JSON',
+        schema: {
+          type: 'object',
+          properties: { id: { type: ['null', 'integer'] }, note: { type: 'string' } },
+          required: ['note'],
+        },
+      },
+    };
+    const table =
+      mode === 'DEBEZIUM'
+        ? { ...cdcTable, recordFailureStrategy: 'SKIP' }
+        : { writeMode: mode, batch: { maxWaitMs: 0 } };
+    const worker = new TableflowMaterializer(config(fileIO, { table, sourceSchemas }));
+    await worker.run({ signal: controller.signal });
+    const snapshot = await writer(fileIO).load();
+    assert.equal(worker.status.recordsSkipped, mode === 'DEBEZIUM' ? 1n : 0n);
+    const rows = [];
+    for (const file of snapshot.activeFiles) {
+      rows.push(...(await decodeParquet(await fileIO.read(`${location}/${file.path}`), snapshot.schema)));
+    }
+    assert.deepEqual(rows.map((row) => [row.cflt_metadata_partition, row.id, row.note]).sort(), [
+      [0, 9007199254740993n, 'first'],
+      [1, 9007199254740993n, 'second'],
+      ...(mode === 'DEBEZIUM' ? [] : [[2, null, 'explicit']]),
+    ]);
+    for (const partition of logs.keys()) {
+      assert.equal(kafka.committed.get(partition), 1n);
+      assert.equal(snapshot.sourceOffsets.get(`orders\u0000${partition}`).nextOffset, 1n);
+    }
+  });
+}
+
+test('Debezium matches binary keys across Protobuf and JSON byte views before replacing or deleting rows', async (t) => {
+  const fileIO = memoryFileIO();
+  const controller = new AbortController();
+  const key = {
+    ...keySchema(),
+    schemaType: 'PROTOBUF',
+    schema: 'syntax = "proto3"; message Key { bytes id = 1; }',
+  };
+  const sourceSchemas = {
+    value: {
+      type: 'JSON',
+      schema: {
+        type: 'object',
+        properties: { id: { type: 'string', 'connect.type': 'bytes' } },
+        required: ['id'],
+      },
+    },
+  };
+  // A sliced Kafka payload with the first Confluent message and a two-byte field.
+  const raw = Uint8Array.from([255, 0, 0, 0, 0, 9, 0, 10, 2, 6, 7, 255]).subarray(1, -1);
+  const event =
+    (body, bytes = raw) =>
+    () => ({ key: bytes, value: Buffer.from(JSON.stringify(body)) });
+  const create = { op: 'c', after: { id: 'Bgc=' } };
+  const logs = new Map([
+    [0, [event(create), event({ op: 'd', before: { id: 'Bgg=' } })]],
+    [1, [event(create, Buffer.from(raw)), event({ op: 'd', before: { id: 'Bgc=' } })]],
+  ]);
+  const kafka = installPartitionedKafka(t, { logs, assignment: [0, 1], controller });
+  const worker = new TableflowMaterializer(
+    config(fileIO, {
+      table: { ...cdcTable, recordFailureStrategy: 'SKIP' },
+      sourceSchemas,
+      schemaRegistry: registry(1, key),
+    }),
+  );
+  await worker.run({ signal: controller.signal });
+  assert.equal(worker.status.recordsSkipped, 1n);
+  assert.equal(worker.status.tombstonesDeleted, 1n);
+  const snapshot = await writer(fileIO).load();
+  assert.equal(snapshot.activeFiles.length, 1);
+  const rows = await decodeParquet(
+    await fileIO.read(`${location}/${snapshot.activeFiles[0].path}`),
+    snapshot.schema,
+  );
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].cflt_metadata_partition, 0);
+  assert.deepEqual([...rows[0].id], [6, 7]);
+  for (const partition of logs.keys()) {
+    assert.equal(kafka.committed.get(partition), 2n);
+    assert.equal(snapshot.sourceOffsets.get(`orders\u0000${partition}`).nextOffset, 2n);
+  }
+});
+
+for (const tombstone of [false, true]) {
+  test('empty JSON keys follow the key schema on ' + (tombstone ? 'tombstones' : 'upserts'), async (t) => {
+    const fileIO = memoryFileIO();
+    const controller = new AbortController();
+    const records = [9, 10].map((id) => () => ({
+      key: Buffer.alloc(0),
+      value: tombstone ? null : jsonChange(id, id)().value,
+    }));
+    const kafka = installPartitionedKafka(t, { logs: new Map([[0, records]]), assignment: [0], controller });
+    const worker = new TableflowMaterializer(config(fileIO, { table: cdcTable, sourceSchemas: jsonSources }));
+    await assert.rejects(worker.run({ signal: controller.signal }), {
+      code: 'KAFKA_RECORD_INVALID',
+      message: /partition 0 offset 0: .*JSON/u,
+    });
+    assert.equal(fileIO.files.size, 0);
+    assert.equal(kafka.commits.length, 0);
+  });
+}
+
+test('APPEND keeps nullable key columns across nulls, batches and restarts', async (t) => {
+  const schema = { type: 'object', properties: { region: { type: 'string' } }, required: ['region'] };
+  for (const type of ['inline', 'JSON', 'AVRO', 'PROTOBUF']) {
+    await t.test(type, async (t) => {
+      const fileIO = memoryFileIO();
+      const options = config(fileIO);
+      let key = Buffer.from('{"region":"west"}');
+      if (type === 'inline') {
+        options.sourceSchemas.key = { type: 'JSON', schema };
+      } else {
+        const subject = 'order-locations';
+        const schemas = {
+          JSON: JSON.stringify(schema),
+          AVRO: JSON.stringify({
+            name: 'Location',
+            type: 'record',
+            fields: [{ name: 'region', type: 'string' }],
+          }),
+          PROTOBUF: 'syntax = "proto3"; message Location { string region = 1; }',
+        };
+        const payload =
+          type === 'JSON'
+            ? key
+            : Buffer.concat([Buffer.from(type === 'AVRO' ? [8] : [0, 10, 4]), Buffer.from('west')]);
+        key = Buffer.concat([Buffer.from([0, 0, 0, 0, 7]), payload]);
+        options.schemaSubjects = { key: subject };
+        options.schemaRegistry = {
+          baseUrl: 'http://registry.test',
+          async fetch(input) {
+            const path = new URL(input.url ?? input).pathname;
+            if (path === '/schemas/ids/7/versions') return Response.json([{ subject, version: 1 }]);
+            assert.ok(['/schemas/ids/7', '/subjects/order-locations/versions/latest'].includes(path), path);
+            return Response.json({ id: 7, subject, version: 1, schemaType: type, schema: schemas[type] });
+          },
+        };
+      }
+      const event = (id, bytes) => () => ({ key: bytes, value: Buffer.from(JSON.stringify({ id })) });
+      const entries = type === 'inline' ? [event(0, null)] : [event(0, key)];
+      const run = async () => {
+        const controller = new AbortController();
+        const kafka = installPartitionedKafka(t, {
+          logs: new Map([[0, entries]]),
+          assignment: [0],
+          controller,
+        });
+        await new TableflowMaterializer(options).run({ signal: controller.signal });
+        assert.equal(kafka.committed.get(0), BigInt(entries.length));
+        t.mock.restoreAll();
+      };
+      await run();
+      const initial = await writer(fileIO).load();
+      assert.equal(initial.schema.fields.find((field) => field.name === 'region').required, false);
+      entries.push(event(1, null), event(2, key), event(3, null));
+      await run();
+      const snapshot = await writer(fileIO).load();
+      const rows = [];
+      for (const file of snapshot.activeFiles) {
+        rows.push(...(await decodeParquet(await fileIO.read(location + '/' + file.path), snapshot.schema)));
+      }
+      assert.deepEqual(
+        rows.map(({ id, region, cflt_key }) => [id, region, cflt_key]),
+        [
+          [0n, type === 'inline' ? null : 'west', type === 'inline' ? null : key.toString('base64')],
+          [1n, null, null],
+          [2n, 'west', key.toString('base64')],
+          [3n, null, null],
+        ],
+      );
+      assert.deepEqual(snapshot.sourceOffsets, offsets({ 0: 4 }));
+    });
+  }
+});
+
+test('a null key cannot drop an existing column or guess a Protobuf message on restart', async (t) => {
+  const fileIO = memoryFileIO();
+  const schema = { type: 'object', properties: { region: { type: 'string' } } };
+  const options = config(fileIO);
+  options.sourceSchemas.key = { type: 'JSON', schema };
+  const controller = new AbortController();
+  const entries = [() => ({ key: Buffer.from('{"region":"west"}'), value: Buffer.from('{"id":0}') })];
+  const logs = new Map([[0, entries]]);
+  installPartitionedKafka(t, { logs, assignment: [0], controller });
+  await new TableflowMaterializer(options).run({ signal: controller.signal });
+  t.mock.restoreAll();
+  entries.push({ id: 1 });
+  for (const candidate of [
+    undefined,
+    {
+      schemaType: 'JSON',
+      schema: JSON.stringify({ type: 'object', properties: { region: { type: 'integer' } } }),
+    },
+    {
+      schemaType: 'JSON',
+      schema: JSON.stringify({ type: 'object', properties: { country: { type: 'string' } } }),
+    },
+    {
+      schemaType: 'PROTOBUF',
+      schema: 'syntax = "proto3"; message A { string region = 1; } message B { int32 region = 1; }',
+    },
+  ]) {
+    const stop = new AbortController();
+    const kafka = installPartitionedKafka(t, { logs, assignment: [0], controller: stop });
+    const registry = {
+      baseUrl: 'http://registry.test',
+      async fetch(input) {
+        assert.equal(new URL(input.url ?? input).pathname, '/subjects/orders-key/versions/latest');
+        return candidate
+          ? Response.json({ ...candidate, subject: 'orders-key', id: 7, version: 1 })
+          : Response.json({ error_code: 40401, message: 'Subject missing' }, { status: 404 });
+      },
+    };
+    const worker = new TableflowMaterializer(config(fileIO, { schemaRegistry: registry }));
+    await assert.rejects(worker.run({ signal: stop.signal }), { code: 'SCHEMA_EVOLUTION_REQUIRED' });
+    assert.deepEqual(kafka.commits, []);
+    assert.deepEqual((await writer(fileIO).load()).sourceOffsets, offsets({ 0: 1 }));
+    t.mock.restoreAll();
+  }
+});
+
+test('nullable APPEND keys preserve shared value columns and UPSERT still requires a key', async (t) => {
+  const warehouse = icebergWarehouse(t);
+  const table = warehouse.recreate();
+  const options = icebergConfig();
+  options.sourceSchemas.key = {
+    type: 'JSON',
+    schema: {
+      ...jsonSchema,
+      properties: { ...jsonSchema.properties, region: { type: 'string' } },
+    },
+  };
+  const logs = new Map([
+    [
+      0,
+      [() => ({ key: Buffer.from('{"id":0,"region":"west"}'), value: Buffer.from('{"id":0}') }), { id: 1 }],
+    ],
+  ]);
+  const controller = new AbortController();
+  installPartitionedKafka(t, { logs, assignment: [0], controller, maxPollRecords: 1 });
+  await new TableflowMaterializer(options).run({ signal: controller.signal });
+  assert.deepEqual(
+    table.rows.map(({ id, region }) => [id, region]),
+    [
+      [0n, 'west'],
+      [1n, null],
+    ],
+  );
+  assert.deepEqual(warehouse.checkpoint(), { 0: '2' });
+
+  const upsert = config(memoryFileIO(), {
+    table: { writeMode: 'UPSERT', batch: { maxRecords: 1, maxWaitMs: 0 } },
+    sourceSchemas: options.sourceSchemas,
+  });
+  const stop = new AbortController();
+  const kafka = installPartitionedKafka(t, {
+    logs: new Map([[0, log(1)]]),
+    assignment: [0],
+    controller: stop,
+  });
+  await assert.rejects(new TableflowMaterializer(upsert).run({ signal: stop.signal }), {
+    code: 'KAFKA_RECORD_INVALID',
+    message: /require a Kafka key/u,
+  });
+  assert.deepEqual(kafka.commits, []);
+});
+
+test('opaque empty key bytes identify a single upsert row', async (t) => {
+  const fileIO = memoryFileIO();
+  const controller = new AbortController();
+  const records = [9, 10].map((id) => () => ({ key: Buffer.alloc(0), value: jsonChange(id, id)().value }));
+  const kafka = installPartitionedKafka(t, { logs: new Map([[0, records]]), assignment: [0], controller });
+  const worker = new TableflowMaterializer(config(fileIO, { table: cdcTable }));
+  await worker.run({ signal: controller.signal });
+  assert.equal(kafka.committed.get(0), 2n);
+  assert.deepEqual(await tableCoordinates(fileIO), ['0:1']);
+});
+
 test('a Debezium key conflict fails before table creation or offset acknowledgement', async (t) => {
   const fileIO = memoryFileIO();
   const controller = new AbortController();
@@ -1148,3 +1660,53 @@ for (const format of ['DELTA', 'ICEBERG']) {
       },
     );
 }
+
+test('Debezium compares optional JSON fields only when supplied on both sides', async (t) => {
+  const fileIO = memoryFileIO();
+  const controller = new AbortController();
+  const fields = {
+    type: 'JSON',
+    schema: {
+      type: 'object',
+      properties: { id: { type: 'integer' }, region: { type: ['null', 'integer'] } },
+      required: ['id'],
+    },
+  };
+  const event = (key, body) => () => ({
+    key: Buffer.from(JSON.stringify(key)),
+    value: Buffer.from(JSON.stringify(body)),
+  });
+  const key = { id: 1 };
+  const explicit = { id: 1, region: null };
+  const image = { id: 1, region: 42 };
+  const logs = new Map([
+    [0, [event(key, { op: 'c', after: image })]],
+    [1, [event(key, { op: 'c', after: key }), event(key, { op: 'd', before: image })]],
+    [
+      2,
+      [
+        event(explicit, { op: 'c', after: explicit }),
+        event(explicit, { op: 'u', after: image }),
+        event(explicit, { op: 'd', before: image }),
+      ],
+    ],
+  ]);
+  const kafka = installPartitionedKafka(t, { logs, assignment: [0, 1, 2], controller });
+  const worker = new TableflowMaterializer(
+    config(fileIO, {
+      table: { ...cdcTable, recordFailureStrategy: 'SKIP' },
+      sourceSchemas: { key: fields, value: fields },
+    }),
+  );
+  await worker.run({ signal: controller.signal });
+  const snapshot = await writer(fileIO).load();
+  const rows = [];
+  for (const file of snapshot.activeFiles)
+    rows.push(...(await decodeParquet(await fileIO.read(`${location}/${file.path}`), snapshot.schema)));
+  assert.deepEqual(rows.map((row) => [row.cflt_metadata_partition, row.id, row.region]).sort(), [
+    [0, 1n, 42n],
+    [2, 1n, null],
+  ]);
+  assert.equal(worker.status.recordsSkipped, 2n);
+  for (const [partition, events] of logs) assert.equal(kafka.committed.get(partition), BigInt(events.length));
+});

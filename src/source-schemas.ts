@@ -36,12 +36,14 @@ import { SchemaEvolutionTracker } from './schema-evolution.js';
 import {
   compileProtobufSchema,
   decodeConfluentProtobuf,
+  defaultProtobufRecord,
   protobufMessageIsRecord,
   protobufSchemaForMessage,
 } from './protobuf-schema.js';
 import type { CompiledProtobufSchema } from './protobuf-schema.js';
 import {
   metadataNames,
+  sameSchema,
   schemaAllowsHistoricalProjection,
   schemaFieldsRetainedInLatest,
 } from './table-schema.js';
@@ -57,7 +59,7 @@ interface CachedSchema {
   beforeSchema?: Record<string, unknown>;
 }
 
-export interface DecodedValue {
+export interface DecodedSchema {
   role: 'key' | 'value';
   subject: string;
   schemaId: number;
@@ -68,13 +70,47 @@ export interface DecodedValue {
   schemaType: 'AVRO' | 'JSON' | 'PROTOBUF';
   protobufMessageName?: string;
   fields?: FieldDefinition[];
+}
+
+export interface DecodedValue extends DecodedSchema {
   value: unknown;
   deleteBefore?: Record<string, unknown>;
 }
 
-export interface ResolvedSourceSchema {
+function schemaOnly({ value: _value, deleteBefore: _before, ...schema }: DecodedValue): DecodedSchema {
+  return schema;
+}
+
+interface InlineSchema extends CachedSchema {
+  descriptor?: DecodedSchema;
+}
+
+interface ResolvedSourceSchema {
   source: SourceSchema;
   evolutionSchema: Record<string, unknown>;
+}
+
+interface BatchSchemaHistory {
+  versions: Map<number, ResolvedSourceSchema>;
+  verified?: {
+    latest: LatestSchemaResponse;
+    start: number;
+    first: ResolvedSourceSchema;
+    target: ResolvedSourceSchema;
+  };
+}
+
+/** A consistent view of registry versions and their projections for one write attempt. */
+export class SchemaBatch {
+  readonly latest = new Map<string, LatestSchemaResponse>();
+  readonly versionCounts = new Map<string, Map<number, number>>();
+  readonly history = new Map<string, BatchSchemaHistory>();
+  projection?: {
+    key: Record<string, unknown> | undefined;
+    value: Record<string, unknown>;
+    table: Schema | undefined;
+    target: Schema;
+  };
 }
 
 interface HistoricalSchemaResolution {
@@ -146,7 +182,9 @@ export function schemaIsRecord(
 
 export function normalizeSourceRecord(decoded: DecodedValue): Record<string, unknown> {
   if (decoded.schemaType === 'AVRO') return normalizeAvroRecord(decoded.value, decoded.schema);
-  if (decoded.schemaType === 'JSON') return normalizeJsonRecord(decoded.value, decoded.schema);
+  // Project missing fields to null after comparing and combining the two
+  // records. Either side can supply a column omitted by the other.
+  if (decoded.schemaType === 'JSON') return normalizeJsonRecord(decoded.value, decoded.schema, true);
   return recordValue(decoded.value, 'Protobuf value');
 }
 
@@ -160,9 +198,7 @@ export function normalizeDeleteKeys(
   const names = Object.keys(keys).filter((name) => Object.hasOwn(before, name));
   if (names.length === 0) return {};
   if (decoded.schemaType === 'AVRO') {
-    const selected = Object.fromEntries(names.map((name) => [name, before[name]]));
-    const fields = normalizeAvroRecord(selected, decoded.schema);
-    return Object.fromEntries(names.map((name) => [name, fields[name]]));
+    return normalizeAvroRecord(before, decoded.schema, names);
   }
   const properties = decoded.schema['properties'] as Record<string, unknown> | undefined;
   // A key column can be absent from the projected row schema.
@@ -173,7 +209,10 @@ export function normalizeDeleteKeys(
       const type =
         (properties && getRecordValue(properties, name)) ??
         (keyProperties && getRecordValue(keyProperties, name));
-      return [name, type === undefined ? before[name] : normalizeJsonValue(before[name], type)];
+      return [
+        name,
+        type === undefined ? before[name] : normalizeJsonValue(before[name], type, true, keys[name]),
+      ];
     }),
   );
 }
@@ -193,7 +232,8 @@ function evolutionSchemaFor(
 }
 
 export class SourceSchemas {
-  readonly #inline = new Map<'key' | 'value', CachedSchema>();
+  readonly #inline = new Map<'key' | 'value', InlineSchema>();
+  #appendKey: DecodedSchema | undefined;
   readonly #schemaCache = new BoundedMap<number, CachedSchema>(256);
   readonly #schemaVersionCache = new BoundedMap<string, number>(1024);
   readonly #schemaHistoryCache = new BoundedMap<string, BoundedMap<number, ResolvedSourceSchema>>(64);
@@ -233,7 +273,11 @@ export class SourceSchemas {
           `sourceSchemas.${role} must describe a JSON object with properties`,
         );
       }
-      this.#inline.set(role, { text, schemaType: 'JSON', schema, validateJson });
+      const inline: InlineSchema = { text, schemaType: 'JSON', schema, validateJson };
+      this.#inline.set(role, inline);
+      if (role === 'key' && config.table?.writeMode !== 'UPSERT') {
+        this.#appendKey = this.#inlineSchema(role, inline);
+      }
     }
   }
 
@@ -250,7 +294,7 @@ export class SourceSchemas {
   ): DecodedValue | undefined | Promise<DecodedValue | undefined> {
     const subject = this.config.schemaSubjects?.[role] ?? `${this.config.kafka.topic}-${role}`;
     const inline = this.#inline.get(role);
-    if (inline) return this.#decodeInline(input, role, subject, inline);
+    if (inline) return this.#decodeInline(input, role, inline);
 
     const wireFormat = this.config.wireFormat?.[role] ?? 'AUTO';
     const framed = wireFormat === 'CONFLUENT' || (wireFormat === 'AUTO' && hasConfluentSchemaId(input));
@@ -280,28 +324,31 @@ export class SourceSchemas {
     return this.decodeAvailable(input, role, latestSchemas, signal);
   }
 
-  #decodeInline(
-    input: Uint8Array,
-    role: 'key' | 'value',
-    subject: string,
-    inline: CachedSchema,
-  ): DecodedValue {
-    const schema = inline.schema!;
-    const evolutionSchema = evolutionSchemaFor(inline, role)!;
-    const cdc = role === 'value' && this.config.table?.valueEnvelope === 'DEBEZIUM';
-    const payload = decodeJsonPayload(input);
-    const { value, deleteBefore } = cdc ? debeziumImage(payload) : { value: payload };
-    if (!cdc || value !== null) inline.validateJson!(value);
-    this.#schemaEvolution.observe(role, `inline:${subject}`, 1, evolutionSchema);
-    return {
+  #inlineSchema(role: 'key' | 'value', inline: InlineSchema): DecodedSchema {
+    if (inline.descriptor) return inline.descriptor;
+    const subject = this.config.schemaSubjects?.[role] ?? `${this.config.kafka.topic}-${role}`;
+    inline.descriptor = {
       role,
       subject: `inline:${subject}`,
       schemaId: role === 'key' ? -1 : -2,
       version: 1,
-      schema,
-      evolutionSchema,
+      schema: inline.schema!,
+      evolutionSchema: evolutionSchemaFor(inline, role)!,
       text: inline.text,
       schemaType: 'JSON',
+    };
+    return inline.descriptor;
+  }
+
+  #decodeInline(input: Uint8Array, role: 'key' | 'value', inline: InlineSchema): DecodedValue {
+    const cdc = role === 'value' && this.config.table?.valueEnvelope === 'DEBEZIUM';
+    const payload = decodeJsonPayload(input);
+    const { value, deleteBefore } = cdc ? debeziumImage(payload) : { value: payload };
+    if (!cdc || value !== null) inline.validateJson!(value);
+    const descriptor = this.#inlineSchema(role, inline);
+    this.#schemaEvolution.observe(role, descriptor.subject, 1, descriptor.evolutionSchema);
+    return {
+      ...descriptor,
       ...(deleteBefore && { deleteBefore }),
       value: cdc && value === null ? null : recordValue(value, `Kafka ${role}`),
     };
@@ -315,7 +362,7 @@ export class SourceSchemas {
   ): Promise<DecodedValue | undefined> {
     const subject = this.config.schemaSubjects?.[role] ?? `${this.config.kafka.topic}-${role}`;
     const inline = this.#inline.get(role);
-    if (inline) return this.#decodeInline(input, role, subject, inline);
+    if (inline) return this.#decodeInline(input, role, inline);
     const wireFormat = this.config.wireFormat?.[role] ?? 'AUTO';
     const framed = wireFormat === 'CONFLUENT' || (wireFormat === 'AUTO' && hasConfluentSchemaId(input));
     if (wireFormat === 'AUTO' && framed) {
@@ -373,7 +420,7 @@ export class SourceSchemas {
       if (!cached.protobuf) {
         throw new TableflowError('SCHEMA_UNSUPPORTED', 'Protobuf schema was not compiled');
       }
-      const decoded = decodeConfluentProtobuf(input, cached.protobuf, framed);
+      const decoded = decodeConfluentProtobuf(input, cached.protobuf, framed, true);
       schema = decoded.schema;
       fields = decoded.fields;
       protobufMessageName = decoded.messageType.fullName;
@@ -401,7 +448,7 @@ export class SourceSchemas {
       }
     }
     this.#schemaEvolution.observe(role, subject, version, evolutionSchema ?? schema, protobufMessageName);
-    return {
+    const result: DecodedValue = {
       role,
       subject,
       schemaId,
@@ -415,6 +462,15 @@ export class SourceSchemas {
       ...(deleteBefore && { deleteBefore }),
       value: role === 'value' && !(afterSchema && value === null) ? recordValue(value, 'Kafka value') : value,
     };
+    if (
+      role === 'key' &&
+      this.config.table?.writeMode !== 'UPSERT' &&
+      (this.#appendKey?.schema !== schema || this.#appendKey.version !== version)
+    ) {
+      // The schema can outlive the poll, but key payloads belong to one row.
+      this.#appendKey = schemaOnly(result);
+    }
+    return result;
   }
 
   async tryDecode(
@@ -444,7 +500,64 @@ export class SourceSchemas {
     return latest;
   }
 
-  #resolvedSchemaForDecoded(source: DecodedValue): ResolvedSourceSchema {
+  get appendKey(): DecodedSchema | undefined {
+    return this.#appendKey;
+  }
+
+  // A worker can restart on a null key. Only recover a registered key projection
+  // that accounts for optional columns already present in the table.
+  async recoverAppendKey(
+    table: Schema,
+    proposed: Schema,
+    latestSchemas: Map<string, LatestSchemaResponse>,
+    signal?: AbortSignal,
+  ): Promise<DecodedSchema | undefined> {
+    if (!this.registry) return undefined;
+    const columns = new Map(proposed.fields.map((field) => [field.name, field]));
+    const missing = table.fields.filter(
+      (field) => !field.required && columns.get(field.name)?.required !== false,
+    );
+    if (missing.length === 0) return undefined;
+    const subject = this.config.schemaSubjects?.key ?? `${this.config.kafka.topic}-key`;
+    let latest: LatestSchemaResponse;
+    try {
+      latest = await this.#latestSchemaForSubject(subject, latestSchemas, signal);
+    } catch (cause) {
+      if (cause instanceof TableflowError && cause.code === 'SCHEMA_REGISTRY_NOT_FOUND') return undefined;
+      throw cause;
+    }
+    const cached = await this.#loadSchemaResponse(latest.id, latest, signal);
+    const message = cached.protobuf && defaultProtobufRecord(cached.protobuf);
+    const schema = message?.schema ?? cached.schema;
+    if (!schema || !schemaIsRecord(cached.schemaType, schema)) return undefined;
+    const projection = icebergSchemaForSources(
+      undefined,
+      {
+        format: cached.schemaType,
+        schema,
+        ...(message && { fields: message.fields }),
+      },
+      metadataNames(this.config.table.metadataColumnNamingScheme ?? 'PORTABLE'),
+    );
+    const names = new Set(projection.fields.map((field) => field.name));
+    // An older value can also be missing later additions. The combined schema
+    // goes through the full history and table checks before any row is written.
+    if (!missing.some((field) => names.has(field.name)) || !schemaFieldsRetainedInLatest(projection, table))
+      return undefined;
+    return (this.#appendKey = {
+      role: 'key',
+      subject,
+      schemaId: latest.id,
+      version: latest.version,
+      schema,
+      evolutionSchema: evolutionSchemaFor(cached, 'key') ?? schema,
+      text: cached.text,
+      schemaType: cached.schemaType,
+      ...(message && { protobufMessageName: message.messageType.fullName, fields: message.fields }),
+    });
+  }
+
+  #resolvedSchemaForDecoded(source: DecodedSchema): ResolvedSourceSchema {
     const sourceSchema: SourceSchema = {
       format: source.schemaType,
       schema: source.schema,
@@ -491,10 +604,8 @@ export class SourceSchemas {
 
   async historicalTargetSchema(
     schema: Schema,
-    sources: readonly DecodedValue[],
-    latestSchemas: Map<string, LatestSchemaResponse>,
-    subjectVersions: Map<string, number[]>,
-    schemaHistory: Map<string, Map<number, ResolvedSourceSchema>>,
+    sources: readonly DecodedSchema[],
+    batch: SchemaBatch,
     tableSchema: Schema | undefined,
     signal?: AbortSignal,
   ): Promise<HistoricalSchemaResolution | undefined> {
@@ -509,10 +620,11 @@ export class SourceSchemas {
         else latestValue = resolved;
         continue;
       }
-      let latest = await this.#latestSchemaForSubject(source.subject, latestSchemas, signal);
+      let latest = await this.#latestSchemaForSubject(source.subject, batch.latest, signal);
       if (source.version > latest.version) {
         latest = await this.#registry.getLatestSchemaBySubject(source.subject, signal, { refresh: true });
-        latestSchemas.set(source.subject, latest);
+        batch.latest.set(source.subject, latest);
+        batch.versionCounts.delete(source.subject);
       }
       if (source.version > latest.version) {
         throw new TableflowError(
@@ -522,13 +634,30 @@ export class SourceSchemas {
       }
       let latestSource = this.#resolvedSchemaForDecoded(source);
       const historyKey = `${source.role}\u0000${source.subject}\u0000${source.protobufMessageName ?? ''}`;
-      let history = schemaHistory.get(historyKey);
-      if (!history) {
+      let entry = batch.history.get(historyKey);
+      if (!entry) {
         const cachedHistory =
           this.#schemaHistoryCache.get(historyKey) ?? new BoundedMap<number, ResolvedSourceSchema>(256);
-        history = cachedHistory;
-        schemaHistory.set(historyKey, history);
+        entry = { versions: cachedHistory };
+        batch.history.set(historyKey, entry);
         this.#schemaHistoryCache.set(historyKey, cachedHistory);
+      }
+      const history = entry.versions;
+      const known = history.get(source.version);
+      const historyStart = Math.max(1, source.version - 1);
+      const verified = entry.verified?.latest === latest ? entry.verified : undefined;
+      // A proof belongs to this batch, subject, role and Protobuf message. Only
+      // reuse it for the exact parsed schema that passed every transition.
+      if (
+        verified &&
+        historyStart >= verified.start &&
+        known?.source.schema === source.schema &&
+        known.evolutionSchema === source.evolutionSchema
+      ) {
+        hasOlderSource ||= source.version < latest.version;
+        if (source.role === 'key') latestKey = verified.target.source;
+        else latestValue = verified.target.source;
+        continue;
       }
       history.set(source.version, latestSource);
       if (source.version === latest.version && source.version > 1) {
@@ -569,31 +698,40 @@ export class SourceSchemas {
       }
       if (source.version < latest.version) {
         hasOlderSource = true;
-        const versions =
-          subjectVersions.get(source.subject) ??
-          (await this.#registry.getVersionsBySubject(source.subject, signal));
-        subjectVersions.set(source.subject, versions);
-        const historyStart = Math.max(1, source.version - 1);
-        const expectedCount = latest.version - historyStart + 1;
-        const subjectRange = versions.filter(
-          (version) => version >= historyStart && version <= latest.version,
-        );
-        if (
-          subjectRange.length !== expectedCount ||
-          subjectRange.some((version, index) => version !== historyStart + index)
-        ) {
-          throw new TableflowError(
-            'SCHEMA_EVOLUTION_REQUIRED',
-            `Cannot verify every schema version for subject '${source.subject}'`,
-          );
+        let versions = batch.versionCounts.get(source.subject);
+        if (!versions) {
+          versions = new Map();
+          for (const version of await this.#registry.getVersionsBySubject(source.subject, signal)) {
+            versions.set(version, (versions.get(version) ?? 0) + 1);
+          }
+          batch.versionCounts.set(source.subject, versions);
+        }
+        // Descending replay extends the range by checking the new prefix and
+        // the transition into the first schema of the previously verified suffix.
+        const suffix =
+          verified &&
+          historyStart < verified.start &&
+          history.get(verified.start)?.evolutionSchema === verified.first.evolutionSchema
+            ? verified
+            : undefined;
+        const end = suffix?.start ?? latest.version;
+        for (let version = historyStart; version <= end; version++) {
+          if (versions.get(version) !== 1) {
+            throw new TableflowError(
+              'SCHEMA_EVOLUTION_REQUIRED',
+              `Cannot verify every schema version for subject '${source.subject}'`,
+            );
+          }
         }
 
         const evolution = new SchemaEvolutionTracker();
-        for (const version of subjectRange) {
+        let first: ResolvedSourceSchema | undefined;
+        for (let version = historyStart; version <= end; version++) {
           let resolved = history.get(version);
+          let response: SchemaSubjectVersionResponse | undefined;
           if (!resolved) {
             try {
-              const response: SchemaSubjectVersionResponse =
+              response =
                 version === latest.version
                   ? latest
                   : await this.#registry.getSchemaBySubjectVersion(source.subject, version, signal);
@@ -611,18 +749,19 @@ export class SourceSchemas {
               hasFutureIncompatibility = true;
               break;
             }
-            if (resolved.source.format !== source.schemaType) {
-              if (version <= source.version) {
-                throw new TableflowError(
-                  'SCHEMA_EVOLUTION_REQUIRED',
-                  `Schema Registry subject '${source.subject}' changed schema format`,
-                );
-              }
-              hasFutureIncompatibility = true;
-              break;
-            }
             history.set(version, resolved);
           }
+          if (resolved.source.format !== source.schemaType) {
+            if (version <= source.version) {
+              throw new TableflowError(
+                'SCHEMA_EVOLUTION_REQUIRED',
+                `Schema Registry subject '${source.subject}' changed schema format`,
+              );
+            }
+            hasFutureIncompatibility = true;
+            break;
+          }
+          first ??= resolved;
           try {
             evolution.observe(
               source.role,
@@ -635,7 +774,7 @@ export class SourceSchemas {
               await this.#assertRegistryCompatibility(
                 source.subject,
                 version,
-                version === latest.version ? latest : undefined,
+                version === latest.version ? latest : response,
                 signal,
               );
             }
@@ -652,6 +791,10 @@ export class SourceSchemas {
           }
           latestSource = resolved;
         }
+        if (!hasFutureIncompatibility && first) {
+          latestSource = suffix?.target ?? latestSource;
+          entry.verified = { latest, start: historyStart, first, target: latestSource };
+        }
       }
       if (source.role === 'key') latestKey = latestSource.source;
       else latestValue = latestSource.source;
@@ -666,19 +809,28 @@ export class SourceSchemas {
       }
       return { targetSchema: tableSchema ?? schema };
     }
-    const latestSchema = icebergSchemaForSources(
-      latestKey,
-      latestValue,
-      metadataNames(this.config.table.metadataColumnNamingScheme ?? 'PORTABLE'),
-      (this.config.table.writeMode ?? 'APPEND') === 'APPEND',
-    );
+    let projection = batch.projection;
     if (
-      !schemaAllowsHistoricalProjection(latestSchema, schema) ||
-      (tableSchema && !schemaFieldsRetainedInLatest(tableSchema, latestSchema))
+      !projection ||
+      projection.key !== latestKey?.schema ||
+      projection.value !== latestValue.schema ||
+      projection.table !== tableSchema
     ) {
-      return undefined;
+      const mapped = icebergSchemaForSources(
+        latestKey,
+        latestValue,
+        metadataNames(this.config.table.metadataColumnNamingScheme ?? 'PORTABLE'),
+        (this.config.table.writeMode ?? 'APPEND') === 'APPEND',
+      );
+      const target = tableSchema && sameSchema(tableSchema, mapped) ? tableSchema : mapped;
+      if (tableSchema && tableSchema !== target && !schemaFieldsRetainedInLatest(tableSchema, target)) {
+        return undefined;
+      }
+      projection = { key: latestKey?.schema, value: latestValue.schema, table: tableSchema, target };
+      batch.projection = projection;
     }
-    return { targetSchema: latestSchema };
+    if (!schemaAllowsHistoricalProjection(projection.target, schema)) return undefined;
+    return { targetSchema: projection.target };
   }
 
   async #assertRegistryCompatibility(

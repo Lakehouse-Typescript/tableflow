@@ -181,6 +181,23 @@ test('parses escaped strings and preserves numeric precision', () => {
   assert.equal(parsed.safe, 12);
 });
 
+test('reports duplicate JSON fields as record or registry errors before schema validation', () => {
+  const data = Buffer.from('{"id":7,"\\u0069d":9}');
+  const framed = Buffer.concat([Buffer.from([0, 0, 0, 0, 1]), data]);
+  for (const [value, hasFrame] of [
+    [data, false],
+    [framed, true],
+  ]) {
+    assert.throws(() => decodeConfluentJson(value, jsonText, hasFrame, { validate: assert.fail }), {
+      code: 'KAFKA_RECORD_INVALID',
+      message: /duplicate JSON field/iu,
+    });
+  }
+  assert.throws(() => decodeConfluentJson(Buffer.from('{}'), '{"type":"null","type":"object"}', false), {
+    code: 'SCHEMA_REGISTRY_INVALID',
+  });
+});
+
 test('validates caller supplied schemas and reports invalid UTF-8 distinctly', () => {
   const schema = { type: 'object' };
   let validated;

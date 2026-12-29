@@ -1,4 +1,5 @@
 import { hash } from 'node:crypto';
+import { parseLosslessJson } from './confluent-json.js';
 import { TableflowError } from './errors.js';
 
 export const MERGE_BUCKETS = 32;
@@ -82,21 +83,43 @@ export class DeltaMergeTargets {
     const targets = bucket === undefined ? this.#all : this.#byBucket.get(bucket);
     if (!targets?.length) return true;
     if (!stats) return false;
-    return statsProveNoMergeMatch(stats, targets, this.#partitionColumn, this.#keyColumn);
+    const range = mergeRange(stats, this.#partitionColumn, this.#keyColumn);
+    if (!range) return false;
+    const { minimumPartition, maximumPartition, minKey, maxKey } = range;
+    const hasBounds = typeof minKey === 'string' && typeof maxKey === 'string' && minKey <= maxKey;
+    // A file containing a single partition can use the same index as the
+    // row merge. An exact key range needs just one lookup, even for a delete.
+    if (minimumPartition === maximumPartition) {
+      const keys = this.#byPartition.get(minimumPartition);
+      if (!keys) return true;
+      if (hasBounds && minKey === maxKey) {
+        const candidate = keys.get(minKey);
+        return candidate === undefined || (bucket !== undefined && bucket !== candidate);
+      }
+      if (keys.size < targets.length) {
+        for (const key of keys.keys()) {
+          if (hasBounds && (key < minKey || key > maxKey)) continue;
+          if (bucket === undefined || keys.get(key) === bucket) return false;
+        }
+        return true;
+      }
+    }
+    return !targets.some(
+      ({ partition, key }) =>
+        partition >= minimumPartition &&
+        partition <= maximumPartition &&
+        (!hasBounds || (key >= minKey && key <= maxKey)),
+    );
   }
 }
 
-function statsProveNoMergeMatch(
-  encoded: string,
-  targets: readonly DeltaMergeTarget[],
-  partitionColumn: string,
-  keyColumn: string,
-): boolean {
+function mergeRange(encoded: string, partitionColumn: string, keyColumn: string) {
   let stats: Record<string, unknown> | undefined;
   try {
-    stats = object(JSON.parse(encoded) as unknown);
+    // Only exact, unambiguous ranges can rule out an existing row.
+    stats = object(parseLosslessJson(encoded));
   } catch {
-    return false;
+    return;
   }
   const minimum = object(stats?.['minValues']);
   const maximum = object(stats?.['maxValues']);
@@ -109,21 +132,11 @@ function statsProveNoMergeMatch(
     !Number.isSafeInteger(maximumPartition) ||
     minimumPartition > maximumPartition
   ) {
-    return false;
+    return;
   }
   const minKey = minimum?.[keyColumn];
   const maxKey = maximum?.[keyColumn];
-  return !targets.some(
-    (target) =>
-      target.partition >= minimumPartition &&
-      target.partition <= maximumPartition &&
-      !(
-        typeof minKey === 'string' &&
-        typeof maxKey === 'string' &&
-        minKey <= maxKey &&
-        (target.key < minKey || target.key > maxKey)
-      ),
-  );
+  return { minimumPartition, maximumPartition, minKey, maxKey };
 }
 
 export function mergeStats(

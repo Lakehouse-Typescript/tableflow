@@ -30,6 +30,7 @@ function projectType(type: IcebergType): unknown {
 }
 
 export function sameSchema(left: Schema, right: Schema): boolean {
+  if (left === right) return true;
   const project = (schema: Schema) =>
     schema.fields
       .map((field) => ({
@@ -51,23 +52,7 @@ function typeAllowsHistoricalProjection(tableType: IcebergType, recordType: Iceb
   }
   if (tableType.type !== recordType.type) return false;
   if (tableType.type === 'struct' && recordType.type === 'struct') {
-    const recordFields = new Map(recordType.fields.map((field) => [field.name, field]));
-    for (const tableField of tableType.fields) {
-      const recordField = recordFields.get(tableField.name);
-      if (!recordField) {
-        if (tableField.required) return false;
-        continue;
-      }
-      if (
-        (tableField.required && !recordField.required) ||
-        !typeAllowsHistoricalProjection(tableField.type, recordField.type)
-      ) {
-        return false;
-      }
-    }
-    return recordType.fields.every((field) =>
-      tableType.fields.some((tableField) => tableField.name === field.name),
-    );
+    return schemaAllowsHistoricalProjection(tableType, recordType);
   }
   if (tableType.type === 'list' && recordType.type === 'list') {
     return (
@@ -85,7 +70,10 @@ function typeAllowsHistoricalProjection(tableType: IcebergType, recordType: Iceb
   return false;
 }
 
-export function schemaAllowsHistoricalProjection(tableSchema: Schema, recordSchema: Schema): boolean {
+export function schemaAllowsHistoricalProjection(
+  tableSchema: Pick<Schema, 'fields'>,
+  recordSchema: Pick<Schema, 'fields'>,
+): boolean {
   const recordFields = new Map(recordSchema.fields.map((field) => [field.name, field]));
   for (const tableField of tableSchema.fields) {
     const recordField = recordFields.get(tableField.name);
@@ -99,10 +87,9 @@ export function schemaAllowsHistoricalProjection(tableSchema: Schema, recordSche
     ) {
       return false;
     }
+    recordFields.delete(tableField.name);
   }
-  return recordSchema.fields.every((field) =>
-    tableSchema.fields.some((tableField) => tableField.name === field.name),
-  );
+  return recordFields.size === 0;
 }
 
 function typeRetainedInLatest(tableType: IcebergType, latestType: IcebergType): boolean {

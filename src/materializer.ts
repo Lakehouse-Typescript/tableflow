@@ -20,23 +20,24 @@ import type {
 import { KafkaClient } from 'kafka-platform/client';
 import { SchemaRegistryClient } from './schema-registry-client.js';
 import type { DeltaFileIO } from './delta-table.js';
-import type { LatestSchemaResponse } from './schema-registry-client.js';
 import { validateConfig } from './config.js';
 import type { TableflowMaterializerConfig } from './config.js';
 import { publishDeadLetters, type RejectedRecord } from './dead-letter.js';
 import { TableflowError } from './errors.js';
+import { parseLosslessJson } from './confluent-json.js';
 import { isKafkaRebalanceError, isRetryableMaterializationError } from './retry-policy.js';
 import { icebergSchemaForSources } from './schema-mapping.js';
 import { DeltaTableWriter } from './delta-table.js';
 import type { DeltaTableSnapshot } from './delta-table.js';
-import { getRecordValue, setRecordValue } from './record.js';
+import { getRecordValue, isStruct, setRecordValue } from './record.js';
 import {
+  SchemaBatch,
   SourceSchemas,
   normalizeDeleteKeys,
   normalizeSourceRecord,
   schemaIsRecord,
 } from './source-schemas.js';
-import type { DecodedValue, ResolvedSourceSchema } from './source-schemas.js';
+import type { DecodedSchema, DecodedValue } from './source-schemas.js';
 import { metadataNames, sameSchema, schemaAllowsHistoricalProjection } from './table-schema.js';
 
 interface SourceOffset {
@@ -86,10 +87,12 @@ interface PositionReader {
 }
 
 interface MaterializedEvent {
-  record: KafkaConsumerRecord;
-  value?: DecodedValue;
-  key?: DecodedValue;
-  row?: Record<string, unknown>;
+  row: Record<string, unknown>;
+  tombstone: boolean;
+}
+
+function encodedKey(key: Uint8Array): string {
+  return Buffer.from(key.buffer, key.byteOffset, key.byteLength).toString('base64');
 }
 
 const SOURCE_OFFSET_SUMMARY = 'tableflow.kafka.offsets';
@@ -167,7 +170,13 @@ function coerceDecimal(value: unknown, type: string): string {
   return scale === 0 ? `${sign}${whole}` : `${sign}${whole}.${fraction}`;
 }
 
-function coerceValue(value: unknown, type: IcebergType): unknown {
+// Avro, Protobuf and JSON can expose the same binary field through different
+// Uint8Array subclasses. Use one view type, including for nested key fields.
+function binaryValue(value: Uint8Array): Buffer {
+  return Buffer.isBuffer(value) ? value : Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+}
+
+function coerceValue(value: unknown, type: IcebergType, comparingKey = false): unknown {
   if (value === null || value === undefined) return value ?? null;
   if (typeof type === 'string') {
     if (type === 'int' || type === 'date') {
@@ -209,15 +218,18 @@ function coerceValue(value: unknown, type: IcebergType): unknown {
     ) {
       throw new TableflowError('KAFKA_RECORD_INVALID', 'String contains an unpaired Unicode surrogate');
     }
-    if (type === 'binary' && !(value instanceof Uint8Array)) {
-      throw new TableflowError('KAFKA_RECORD_INVALID', "Value is not binary for Iceberg type 'binary'");
+    if (type === 'binary') {
+      if (!(value instanceof Uint8Array)) {
+        throw new TableflowError('KAFKA_RECORD_INVALID', "Value is not binary for Iceberg type 'binary'");
+      }
+      return comparingKey ? binaryValue(value) : value;
     }
     const fixed = /^fixed\[(\d+)\]$/u.exec(type);
     if (fixed) {
       if (!(value instanceof Uint8Array) || value.byteLength !== Number(fixed[1])) {
         throw new TableflowError('KAFKA_RECORD_INVALID', `Value does not match Iceberg type '${type}'`);
       }
-      return value;
+      return comparingKey ? binaryValue(value) : value;
     }
     if (type === 'unknown') {
       throw new TableflowError('KAFKA_RECORD_INVALID', "Value is not null for Iceberg type 'unknown'");
@@ -226,20 +238,19 @@ function coerceValue(value: unknown, type: IcebergType): unknown {
   }
   switch (type.type) {
     case 'struct': {
-      if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+      if (!isStruct(value)) {
         throw new TableflowError('KAFKA_RECORD_INVALID', 'Iceberg struct value did not decode to an object');
       }
-      const input = value as Record<string, unknown>;
       const output: Record<string, unknown> = {};
       for (const field of type.fields) {
-        const item = getRecordValue(input, field.name);
+        const item = getRecordValue(value, field.name);
         if (item === undefined || item === null) {
           if (field.required) {
             throw new TableflowError('KAFKA_RECORD_INVALID', `Required field '${field.name}' is null`);
           }
           setRecordValue(output, field.name, null);
         } else {
-          setRecordValue(output, field.name, coerceValue(item, field.type));
+          setRecordValue(output, field.name, coerceValue(item, field.type, comparingKey));
         }
       }
       return output;
@@ -252,15 +263,11 @@ function coerceValue(value: unknown, type: IcebergType): unknown {
         if ((item === null || item === undefined) && type['element-required']) {
           throw new TableflowError('KAFKA_RECORD_INVALID', 'Required Iceberg list element is null');
         }
-        return coerceValue(item, type.element);
+        return coerceValue(item, type.element, comparingKey);
       });
     case 'map': {
       const entries =
-        value instanceof Map
-          ? [...value.entries()]
-          : typeof value === 'object' && value !== null && !Array.isArray(value)
-            ? Object.entries(value)
-            : undefined;
+        value instanceof Map ? [...value.entries()] : isStruct(value) ? Object.entries(value) : undefined;
       if (!entries) {
         throw new TableflowError('KAFKA_RECORD_INVALID', 'Iceberg map value did not decode to a map');
       }
@@ -272,36 +279,47 @@ function coerceValue(value: unknown, type: IcebergType): unknown {
           if ((item === null || item === undefined) && type['value-required']) {
             throw new TableflowError('KAFKA_RECORD_INVALID', 'Required Iceberg map value is null');
           }
-          return [coerceValue(key, type.key), coerceValue(item, type.value)];
+          return [coerceValue(key, type.key, comparingKey), coerceValue(item, type.value, comparingKey)];
         }),
       );
     }
   }
 }
 
-function checkDebeziumKey(
+// Work on supplied fields before rowForTable fills absent values with null.
+// Only structs have independently supplied children. A map or list is one value.
+function applyKeyFields(
   keys: Record<string, unknown>,
   fields: Record<string, unknown>,
-  schema: Schema,
-  image: 'before' | 'after',
+  schema: Pick<Schema, 'fields'>,
+  image?: 'before' | 'after',
+  path = '',
 ) {
   for (const { name, type } of schema.fields) {
-    if (!Object.hasOwn(keys, name) || !Object.hasOwn(fields, name)) continue;
-    if (!isDeepStrictEqual(coerceValue(keys[name], type), coerceValue(fields[name], type))) {
+    if (!Object.hasOwn(keys, name)) continue;
+    const key = keys[name];
+    if (!Object.hasOwn(fields, name)) {
+      if (image !== 'before') setRecordValue(fields, name, key);
+      continue;
+    }
+    const value = fields[name];
+    if (typeof type === 'object' && type.type === 'struct' && isStruct(key) && isStruct(value)) {
+      applyKeyFields(key, value, type, image, path + name + '.');
+    } else if (image && !isDeepStrictEqual(coerceValue(key, type, true), coerceValue(value, type, true))) {
       throw new TableflowError(
         'KAFKA_RECORD_INVALID',
-        `Debezium key field '${name}' differs from the ${image} image`,
+        `Debezium key field '${path}${name}' differs from the ${image} image`,
       );
     }
   }
 }
 
-function sourceRow(key: DecodedValue | undefined, value: DecodedValue, debeziumSchema?: Schema) {
+function sourceRow(key: DecodedValue | undefined, value: DecodedValue, schema: Schema, image?: 'after') {
   const fields = normalizeSourceRecord(value);
-  if (!key || !schemaIsRecord(key.schemaType, key.schema)) return { ...fields };
-  const keys = normalizeSourceRecord(key);
-  if (debeziumSchema) checkDebeziumKey(keys, fields, debeziumSchema, 'after');
-  return { ...keys, ...fields };
+  if (key && schemaIsRecord(key.schemaType, key.schema)) {
+    applyKeyFields(normalizeSourceRecord(key), fields, schema, image);
+  }
+  return fields;
 }
 
 function rowForTable(row: Record<string, unknown>, schema: Schema): Record<string, unknown> {
@@ -568,6 +586,8 @@ export class TableflowMaterializer {
   readonly #startingOffsets = new Map<string, bigint>();
   readonly #staleRewinds = new Map<string, bigint>();
   #assignmentRevision = 0;
+  #pendingAssignment: BatchCheckpoint | undefined;
+  #polling = false;
   #lastCommittedAt: string | undefined;
   #stalledSince: string | undefined;
   #stall: TableflowStall | undefined;
@@ -719,7 +739,7 @@ export class TableflowMaterializer {
           await this.#waitForRetry(cause, retryAttempt++, signal);
         }
       }
-      const consumer = this.#createConsumer();
+      const consumer = this.#createConsumer(signal);
       this.#consumer = consumer;
       await consumer.subscribe([this.#config.kafka.topic]);
       this.#state = 'running';
@@ -759,13 +779,17 @@ export class TableflowMaterializer {
       const discardBuffered = async (records: readonly KafkaConsumerRecord[]): Promise<void> => {
         operation = 'rewind';
         const first = firstSourceOffsets(records, buffered);
-        await retryPosition(() => this.#rewindBatch(first));
+        await retryPosition(() => this.#rewindBatch(first, signal));
         buffered = [];
         bufferedBytes = 0;
         bufferedSince = 0;
         bufferedRevision = this.#assignmentRevision;
       };
       while (!signal?.aborted) {
+        if (this.#pendingAssignment) {
+          await discardBuffered([]);
+          clearProgressWatch();
+        }
         if (buffered.length > 0) watchProgress();
         let polled: readonly KafkaConsumerRecord[] = [];
         let pollWaitElapsed = false;
@@ -790,6 +814,7 @@ export class TableflowMaterializer {
             : signal;
           try {
             operation = 'poll';
+            this.#polling = true;
             polled = await consumer.poll(pollSignal ? { signal: pollSignal } : {});
             this.#lastError = undefined;
             this.#lastErrorCause = undefined;
@@ -802,6 +827,7 @@ export class TableflowMaterializer {
               continue;
             }
           } finally {
+            this.#polling = false;
             if (timer !== undefined) clearTimeout(timer);
           }
         }
@@ -854,11 +880,7 @@ export class TableflowMaterializer {
         const recordsWrittenBefore = this.#recordsWritten;
         // A failed refresh can already have updated local offsets. Compare every
         // retry and schema change against the checkpoint used to fetch this batch.
-        const batchCheckpoint: BatchCheckpoint = {
-          offsets: new Map(this.#sourceOffsets),
-          reset: this.#sourceOffsetsReset,
-          hasTable: this.#tableSchema !== undefined,
-        };
+        const batchCheckpoint = this.#checkpoint();
         let materialized = false;
         for (;;) {
           try {
@@ -996,7 +1018,15 @@ export class TableflowMaterializer {
     return this.#closePromise;
   }
 
-  #createConsumer(): KafkaConsumer {
+  #checkpoint(): BatchCheckpoint {
+    return {
+      offsets: new Map(this.#sourceOffsets),
+      reset: this.#sourceOffsetsReset,
+      hasTable: this.#tableSchema !== undefined,
+    };
+  }
+
+  #createConsumer(signal?: AbortSignal): KafkaConsumer {
     const configuredListener = this.#config.consumer?.rebalanceListener;
     const rebalanceListener = {
       onPartitionsRevoked: (partitions: readonly KafkaConsumerPartition[]) => {
@@ -1008,6 +1038,11 @@ export class TableflowMaterializer {
         return configuredListener?.onPartitionsLost?.call(configuredListener, partitions);
       },
       onPartitionsAssigned: async (partitions: readonly KafkaConsumerPartition[]) => {
+        // A synchronous subscription can use the startup read. Joining during
+        // poll can take long enough for a previously loaded table to change.
+        if ((this.#assignmentRevision > 0 || (this.#polling && this.#tableSchema)) && !signal?.aborted) {
+          this.#pendingAssignment ??= this.#checkpoint();
+        }
         this.#assignmentRevision += 1;
         if (!this.#hasSourceCheckpoint) {
           // The consumer reloads these positions from the group, which may have moved.
@@ -1016,6 +1051,12 @@ export class TableflowMaterializer {
           }
         }
         await configuredListener?.onPartitionsAssigned?.call(configuredListener, partitions);
+        if (this.#pendingAssignment) {
+          // A background rebalance can interrupt a table write. In that case the
+          // run loop refreshes and seeks after the write has settled.
+          if (this.#polling) await this.#rewindBatch(new Map(), signal);
+          return;
+        }
         await this.#restoreAssignedPartitions(partitions);
       },
     };
@@ -1259,7 +1300,7 @@ export class TableflowMaterializer {
     this.#hasSourceCheckpoint = true;
     let checkpoint: unknown;
     try {
-      checkpoint = JSON.parse(encoded) as unknown;
+      checkpoint = parseLosslessJson(encoded);
     } catch (cause) {
       throw new TableflowError('KAFKA_RECORD_INVALID', 'Iceberg source offset checkpoint is invalid JSON', {
         cause,
@@ -1435,9 +1476,8 @@ export class TableflowMaterializer {
       );
     }
 
-    const latestSchemas = new Map<string, LatestSchemaResponse>();
-    const subjectVersions = new Map<string, number[]>();
-    const schemaHistory = new Map<string, Map<number, ResolvedSourceSchema>>();
+    const schemaBatch = new SchemaBatch();
+    const latestSchemas = schemaBatch.latest;
     const validatedSchemaPairs = new Map<string, Schema>();
     const deleteKeySchemas = new WeakMap<object, Schema>();
 
@@ -1458,8 +1498,29 @@ export class TableflowMaterializer {
       return true;
     };
     const metadataNamesForTable = metadataNames(this.#config.table.metadataColumnNamingScheme ?? 'PORTABLE');
+    const mappedSchema = (key: DecodedSchema | undefined, value: DecodedSchema) =>
+      icebergSchemaForSources(
+        key
+          ? { format: key.schemaType, schema: key.schema, ...(key.fields && { fields: key.fields }) }
+          : undefined,
+        { format: value.schemaType, schema: value.schema, ...(value.fields && { fields: value.fields }) },
+        metadataNamesForTable,
+        mode === 'APPEND',
+      );
+    // Retain only the projected row or delete key while waiting to commit a batch.
+    const stageUpsert = (record: KafkaConsumerRecord, row?: Record<string, unknown>) => {
+      const key = row ? row['cflt_key'] : record.key === null ? null : encodedKey(record.key);
+      if (typeof key !== 'string') {
+        throw new TableflowError('KAFKA_RECORD_INVALID', 'UPSERT records require a Kafka key');
+      }
+      const identity = `${record.topic}\u0000${record.partition}\u0000${key}`;
+      latestUpsertEvents.set(identity, {
+        row: row ?? { cflt_key: key, [metadataNamesForTable[1]]: record.partition },
+        tombstone: row === undefined,
+      });
+    };
     const tableRow = (record: KafkaConsumerRecord, row: Record<string, unknown>) => {
-      row['cflt_key'] = record.key === null ? null : Buffer.from(record.key).toString('base64');
+      row['cflt_key'] = record.key === null ? null : encodedKey(record.key);
       row[metadataNamesForTable[0]] = record.topic;
       row[metadataNamesForTable[1]] = record.partition;
       row[metadataNamesForTable[2]] = record.offset;
@@ -1475,26 +1536,17 @@ export class TableflowMaterializer {
           skippedTombstones += 1n;
           continue;
         }
-        let key: DecodedValue | undefined;
-        let identity: string;
         try {
           if (record.key === null) {
             throw new TableflowError('KAFKA_RECORD_INVALID', 'UPSERT tombstones require a Kafka key');
           }
-          const decodedKey =
-            record.key.byteLength > 0
-              ? this.#schemas.tryDecodeAvailable(record.key, 'key', latestSchemas, signal)
-              : undefined;
-          key = decodedKey instanceof Promise ? await decodedKey : decodedKey;
-          identity = this.#upsertIdentity(record);
+          const decodedKey = this.#schemas.tryDecodeAvailable(record.key, 'key', latestSchemas, signal);
+          if (decodedKey instanceof Promise) await decodedKey;
+          stageUpsert(record);
         } catch (cause) {
           if (handleInvalidRecord(record, cause)) continue;
           throw cause;
         }
-        latestUpsertEvents.set(identity, {
-          record,
-          ...(key && { key }),
-        });
         continue;
       }
 
@@ -1511,7 +1563,7 @@ export class TableflowMaterializer {
         }
         value = decodedValue;
         const decodedKey =
-          record.key !== null && record.key.byteLength > 0
+          record.key !== null
             ? this.#schemas.tryDecodeAvailable(record.key, 'key', latestSchemas, signal)
             : undefined;
         key = decodedKey instanceof Promise ? await decodedKey : decodedKey;
@@ -1537,63 +1589,60 @@ export class TableflowMaterializer {
                 );
                 deleteKeySchemas.set(definition, schema);
               }
-              checkDebeziumKey(keys, before, schema, 'before');
+              applyKeyFields(keys, before, schema, 'before');
             }
           } catch (cause) {
             if (handleInvalidRecord(record, cause)) continue;
             throw cause;
           }
         }
-        latestUpsertEvents.set(this.#upsertIdentity(record), { record, ...(key && { key }) });
+        stageUpsert(record);
         continue;
       }
+      // Null keys contribute no values, but their nullable columns are part of the table.
+      const projectedKey = key ?? (mode === 'APPEND' ? this.#schemas.appendKey : undefined);
       const schemaPair = JSON.stringify([
-        key?.schemaId,
-        key?.version,
-        key?.protobufMessageName,
+        projectedKey?.schemaId,
+        projectedKey?.version,
+        projectedKey?.protobufMessageName,
         value.schemaId,
         value.version,
         value.protobufMessageName,
       ]);
       const cached = validatedSchemaPairs.get(schemaPair);
       const validated = cached && cached === this.#tableSchema;
-      const schema = validated
-        ? cached
-        : icebergSchemaForSources(
-            key
-              ? {
-                  format: key.schemaType,
-                  schema: key.schema,
-                  ...(key.fields && { fields: key.fields }),
-                }
-              : undefined,
-            {
-              format: value.schemaType,
-              schema: value.schema,
-              ...(value.fields && { fields: value.fields }),
-            },
-            metadataNamesForTable,
-            mode === 'APPEND',
-          );
+      let schema = validated ? cached : mappedSchema(projectedKey, value);
       let checked: Record<string, unknown> | undefined;
       if (this.#config.table.valueEnvelope === 'DEBEZIUM' && key) {
         try {
-          checked = sourceRow(key, value, schema);
+          checked = sourceRow(key, value, schema, 'after');
         } catch (cause) {
           if (handleInvalidRecord(record, cause)) continue;
           throw cause;
         }
       }
       if (!validated) {
-        const historicalResolution = await this.#schemas.historicalTargetSchema(
-          schema,
-          key ? [value, key] : [value],
-          latestSchemas,
-          subjectVersions,
-          schemaHistory,
-          this.#tableSchema,
-          signal,
-        );
+        const resolveHistory = (keySchema: DecodedSchema | undefined) =>
+          this.#schemas.historicalTargetSchema(
+            schema,
+            keySchema ? [value, keySchema] : [value],
+            schemaBatch,
+            this.#tableSchema,
+            signal,
+          );
+        let historicalResolution = await resolveHistory(projectedKey);
+        if (!projectedKey && record.key === null && this.#tableSchema) {
+          const recovered = await this.#schemas.recoverAppendKey(
+            this.#tableSchema,
+            historicalResolution?.targetSchema ?? schema,
+            latestSchemas,
+            signal,
+          );
+          if (recovered) {
+            schema = mappedSchema(recovered, value);
+            historicalResolution = await resolveHistory(recovered);
+          }
+        }
         const ensuredDeltaSnapshot = await this.#ensureTable(
           historicalResolution?.targetSchema ?? schema,
           false,
@@ -1603,7 +1652,8 @@ export class TableflowMaterializer {
         if (ensuredDeltaSnapshot) deltaSnapshot = ensuredDeltaSnapshot;
         if (
           !this.#tableSchema ||
-          (!sameSchema(this.#tableSchema, schema) &&
+          (historicalResolution?.targetSchema !== this.#tableSchema &&
+            !sameSchema(this.#tableSchema, schema) &&
             !(historicalResolution && schemaAllowsHistoricalProjection(this.#tableSchema, schema)))
         ) {
           throw new TableflowError(
@@ -1613,10 +1663,9 @@ export class TableflowMaterializer {
         }
         validatedSchemaPairs.set(schemaPair, this.#tableSchema);
       }
-      const event = { record, value, ...(key && { key }) };
       let row: Record<string, unknown>;
       try {
-        row = tableRow(record, checked ?? sourceRow(key, value));
+        row = tableRow(record, checked ?? sourceRow(key, value, schema));
       } catch (cause) {
         if (handleInvalidRecord(record, cause)) continue;
         throw cause;
@@ -1624,7 +1673,7 @@ export class TableflowMaterializer {
       if (mode === 'APPEND') {
         appendRows.push(row);
       } else {
-        latestUpsertEvents.set(this.#upsertIdentity(record), { ...event, row });
+        stageUpsert(record, row);
       }
     }
 
@@ -1698,18 +1747,9 @@ export class TableflowMaterializer {
 
     const upsertRows: Record<string, unknown>[] = [];
     const tombstoneRows: Record<string, unknown>[] = [];
-    for (const event of latestUpsertEvents.values()) {
-      if (event.value) {
-        if (!event.row) {
-          throw new TableflowError('KAFKA_RECORD_INVALID', 'UPSERT record has no materialized row');
-        }
-        upsertRows.push(event.row);
-      } else {
-        tombstoneRows.push({
-          cflt_key: Buffer.from(event.record.key!).toString('base64'),
-          [metadataNamesForTable[1]]: event.record.partition,
-        });
-      }
+    for (const { row, tombstone } of latestUpsertEvents.values()) {
+      if (tombstone) tombstoneRows.push(row);
+      else upsertRows.push(row);
     }
 
     if ((upsertRows.length === 0 && tombstoneRows.length === 0) || (upsertRows.length === 0 && !hasTable)) {
@@ -1775,13 +1815,6 @@ export class TableflowMaterializer {
     this.#tombstonesDeleted += BigInt(tombstoneRows.length);
     this.#recordSkippedRecords(skippedRecords);
     return true;
-  }
-
-  #upsertIdentity(record: KafkaConsumerRecord): string {
-    if (record.key === null) {
-      throw new TableflowError('KAFKA_RECORD_INVALID', 'UPSERT records require a Kafka key');
-    }
-    return `${record.topic}\u0000${record.partition}\u0000${Buffer.from(record.key).toString('base64')}`;
   }
 
   async #commitCheckpointOnly(
@@ -2051,15 +2084,29 @@ export class TableflowMaterializer {
     await this.#ensureSourceTopicMarker(signal);
   }
 
-  async #rewindBatch(firstOffsets: ReadonlyMap<string, bigint>): Promise<void> {
+  async #rewindBatch(firstOffsets: ReadonlyMap<string, bigint>, signal?: AbortSignal): Promise<void> {
     if (!this.#consumer) return;
+    const revision = this.#assignmentRevision;
+    const previous = this.#pendingAssignment;
+    if (previous) {
+      // Seek retained partitions too. After a rollback they can be idle at the
+      // old end of the log, so waiting for a record would leave a permanent gap.
+      if (this.#table) await this.#refreshIcebergCheckpoint(signal);
+      else await this.#loadExistingTable(signal);
+      this.#batchNeedsRewind(previous, []);
+      this.#restoreAllOnRewind = true;
+      this.#staleRewinds.clear();
+    }
     for (const partition of this.#consumer.assignment) {
+      if (revision !== this.#assignmentRevision) return;
       const key = offsetKey(partition.topic, partition.partition);
       const first = firstOffsets.get(key);
       if (first === undefined && !this.#restoreAllOnRewind) continue;
       const offset = this.#resumeOffset(key) ?? first;
       if (offset !== undefined) await this.#consumer.seek(partition, offset);
     }
+    if (revision !== this.#assignmentRevision) return;
+    this.#pendingAssignment = undefined;
     this.#restoreAllOnRewind = false;
   }
 }

@@ -1,6 +1,8 @@
-# Tableflow — Kafka to Apache Iceberg and Delta Lake in TypeScript
+# Tableflow
 
-Turn Kafka topics into Iceberg or Delta Lake tables and resume from a committed checkpoint. Use inline JSON schemas or Confluent Schema Registry for Avro, JSON Schema and Protobuf. Manage Confluent Tableflow Cloud with the same package.
+Turn a Kafka topic into an Apache Iceberg or Delta Lake table. Tableflow saves a checkpoint as it writes so the next run can pick up where it left off.
+
+Define JSON schemas inline or use Confluent Schema Registry for Avro, JSON Schema and Protobuf. The package also includes a client for Confluent Tableflow Cloud.
 
 Node.js 22.15+ · [`tableflow` on npm](https://www.npmjs.com/package/tableflow) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/tableflow/blob/main/FEATURES.md) · [Local and cloud configuration](docs/usage.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
@@ -10,24 +12,32 @@ Node.js 22.15+ · [`tableflow` on npm](https://www.npmjs.com/package/tableflow) 
 
 ## Quick start
 
-For an existing Kafka deployment, install the package in your application.
+Starting from scratch? [Run the local example](#run-the-local-pipeline) to start Kafka and an Iceberg catalog together. If you already have a broker, install Tableflow in your application.
 
 ```sh
 npm install tableflow
 ```
 
-Set your brokers, topic and catalog in [tableflow.json](docs/usage.md#configure-a-materializer), then run `npx tableflow --config ./tableflow.json`. The CLI defaults to append mode. For a keyed change stream, [apply Debezium JSON updates and deletes](docs/materialization.md#debezium-json) with UPSERT or [stream registered Debezium Avro from PostgreSQL into Iceberg](docs/postgres-iceberg.md).
+Copy the [sample configuration](docs/usage.md#configure-a-materializer) to `tableflow.json`. Set your brokers, topic, schema registry and Iceberg catalog, then start the materializer.
+
+```sh
+npx tableflow --config ./tableflow.json
+```
+
+The CLI appends records by default. For a stream keyed by record ID, use UPSERT to [apply Debezium JSON updates and deletes](docs/materialization.md#debezium-json). For an Avro source, follow the [PostgreSQL to Iceberg walkthrough](docs/postgres-iceberg.md).
 
 ## Run the local pipeline
 
-For a complete example, use a source checkout with npm, OpenSSL, Python 3 and `venv`. The first run needs network access to install a temporary catalog and PyIceberg.
+From the repository root, use npm, OpenSSL and Python 3 with `venv`. The first run downloads a temporary catalog and PyIceberg.
 
 ```sh
 npm ci
 npm run example:iceberg
 ```
 
-The example starts Kafka and an Iceberg catalog, writes 1,000 orders across three partitions and resumes from the checkpoint for 500 more. Both TypeScript and PyIceberg verify **1,500 orders**, their offsets and the total in cents. The example closes the services and removes its temporary files.
+Kafka receives 1,000 orders across three partitions. Tableflow writes them to Iceberg, then resumes from its checkpoint to process 500 more.
+
+TypeScript and PyIceberg each verify **1,500 orders**, their offsets and the total in cents. The script stops the services and removes its temporary files on exit.
 
 ## Guides
 

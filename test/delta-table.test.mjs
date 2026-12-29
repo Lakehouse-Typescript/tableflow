@@ -3,6 +3,7 @@ import test from 'node:test';
 import { decodeParquet, encodeParquet } from 'iceberg-typescript/parquet';
 import { defineSchema } from 'iceberg-typescript';
 import { DeltaTableWriter } from '../dist/delta-table.js';
+import { DeltaMergeTargets, mergeBucket } from '../dist/delta-merge.js';
 
 const location = '/warehouse/orders';
 const schema = defineSchema([
@@ -430,6 +431,48 @@ test('merges Delta upserts, applies tombstones, and replaces active files', asyn
   ]);
 });
 
+test('Delta UPSERT partition pruning agrees with a full search for exact and partial key ranges', () => {
+  const targets = new DeltaMergeTargets(['cflt_key', 'partition']);
+  const entries = [];
+  for (let partition = 0; partition < 40; partition++) {
+    for (const key of partition % 2 === 0 ? ['', 'a', 'h'] : ['b', 'h']) {
+      const bucket = targets.add({ partition, cflt_key: key });
+      entries.push({ partition, key, bucket });
+    }
+  }
+  for (const bucket of [undefined, mergeBucket(''), mergeBucket('a'), mergeBucket('b')]) {
+    for (const [lo, hi] of [
+      [0, 0],
+      [3, 3],
+      [3, 8],
+      [40, 40],
+    ]) {
+      for (const [min, max] of [
+        ['', ''],
+        ['a', 'a'],
+        ['b', 'b'],
+        ['f', 'h'],
+        ['c', 'f'],
+        ['z', 'a'],
+        [null, null],
+      ]) {
+        const stats = JSON.stringify({
+          minValues: { partition: lo, cflt_key: min },
+          maxValues: { partition: hi, cflt_key: max },
+        });
+        const matches = entries.some(
+          (item) =>
+            (bucket === undefined || bucket === item.bucket) &&
+            item.partition >= lo &&
+            item.partition <= hi &&
+            (min === null || min > max || (item.key >= min && item.key <= max)),
+        );
+        assert.equal(targets.canSkip(bucket, stats), !matches, JSON.stringify({ bucket, stats }));
+      }
+    }
+  }
+});
+
 test('Delta UPSERT checks file statistics only against keys in the same bucket', async () => {
   const reads = [];
   const { io } = memoryFileIO({
@@ -485,6 +528,171 @@ test('Delta UPSERT checkpoints missing tombstones without replacing unchanged bu
   assert.deepEqual(restarted.sourceOffsets, offsets);
   assert.deepEqual(restarted.activeFiles, first.activeFiles);
   assert.deepEqual(await activeRows(io, restarted), rows);
+});
+
+function compactFile(files, snapshot, parquet) {
+  const path = 'compacted.parquet';
+  files.set(location + '/' + path, parquet);
+  addCommit(files, Number(snapshot.version) + 1, [
+    { commitInfo: { operation: 'OPTIMIZE' } },
+    ...snapshot.activeFiles.map((file) => ({ remove: { path: file.path, dataChange: false } })),
+    { add: { path, size: parquet.length, dataChange: false, modificationTime: 1, partitionValues: {} } },
+  ]);
+}
+
+test('Delta uses names for compacted keys, nested records and collections across schema additions', async (t) => {
+  const pair = (reverse = false) => ({
+    type: 'struct',
+    fields: (reverse ? ['right', 'left'] : ['left', 'right']).map((name) => ({
+      name,
+      type: 'string',
+      required: true,
+    })),
+  });
+  const columns = (reverse = false) => [
+    { name: reverse ? 'value' : 'cflt_key', type: 'string', required: true },
+    { name: 'partition', type: 'int', required: true },
+    { name: reverse ? 'cflt_key' : 'value', type: 'string', required: true },
+    { name: 'details', type: pair(reverse), required: true },
+    { name: 'items', type: { type: 'list', element: pair(reverse), elementRequired: true }, required: true },
+    {
+      name: 'labels',
+      type: { type: 'map', key: 'string', value: pair(reverse), valueRequired: true },
+      required: true,
+    },
+  ];
+  const row = (cflt_key, partition, value) => ({
+    cflt_key,
+    partition,
+    value,
+    details: { left: value, right: 'other' },
+    items: [{ left: 'item', right: value }],
+    labels: new Map([['group', { left: 'label', right: value }]]),
+  });
+  for (const ids of ['reordered', 'partial', 'none']) {
+    await t.test(ids, async () => {
+      const { io, files } = memoryFileIO();
+      const writer = writerFor(io);
+      await writer.ensureSchema(defineSchema(columns()));
+      const original = [row('a', 0, 'alice'), row('b', 0, 'a'), row('a', 1, 'other')];
+      const initial = await writer.append(original, checkpoint(1));
+      const physical = JSON.parse(
+        JSON.stringify(defineSchema(columns(true)), (key, value) => {
+          if (key !== 'id' && !key.endsWith('-id')) return value;
+          return ids === 'none' || (ids === 'partial' && value % 2 === 1) ? undefined : value;
+        }),
+      );
+      const bytes = encodeParquet(physical, original);
+      const copy = Uint8Array.from(bytes);
+      compactFile(files, initial, bytes);
+      const current = writerFor(io);
+      await current.ensureSchema(
+        defineSchema([...columns(), { name: 'region', type: 'string', required: false }]),
+      );
+      const added = { ...row('c', 1, 'recent'), region: 'west' };
+      await current.append([added], checkpoint(2));
+      const snapshot = await current.upsert(
+        [],
+        [{ cflt_key: 'a', partition: 0 }],
+        ['cflt_key', 'partition'],
+        checkpoint(3),
+      );
+      const actual = (await activeRows(io, snapshot)).sort((a, b) => a.cflt_key.localeCompare(b.cflt_key));
+      assert.deepEqual(actual, [{ ...original[2], region: null }, { ...original[1], region: null }, added]);
+      assert.deepEqual(Uint8Array.from(bytes), copy);
+      assert.deepEqual((await writerFor(io).load()).sourceOffsets, checkpoint(3));
+    });
+  }
+});
+
+test('ambiguous sibling paths stop Delta UPSERT before either row or checkpoint changes', async () => {
+  const { io, files } = memoryFileIO();
+  const writer = writerFor(io);
+  const dataSchema = defineSchema([
+    { name: 'cflt_key', type: 'string', required: true },
+    { name: 'partition', type: 'int', required: true },
+    {
+      name: 'details',
+      type: {
+        type: 'struct',
+        fields: [
+          { name: 'first', type: 'string', required: false },
+          { name: 'other', type: 'string', required: false },
+        ],
+      },
+      required: false,
+    },
+  ]);
+  await writer.ensureSchema(dataSchema);
+  const rows = [{ cflt_key: 'a', partition: 0, details: { first: 'one', other: 'two' } }];
+  const initial = await writer.append(rows, checkpoint(1));
+  const malformed = Buffer.from(encodeParquet(dataSchema, rows));
+  const start = malformed.length - 8 - malformed.readUInt32LE(malformed.length - 8);
+  const name = malformed.indexOf('other', start);
+  assert.ok(name >= start);
+  malformed.write('first', name);
+  compactFile(files, initial, malformed);
+  const before = [...files.keys()];
+  await assert.rejects(
+    writerFor(io).upsert([], rows, ['cflt_key', 'partition'], checkpoint(2)),
+    (error) =>
+      error.code === 'MATERIALIZATION_FAILED' && /duplicate column 'first'/u.test(error.cause.message),
+  );
+  assert.deepEqual([...files.keys()], before);
+  assert.deepEqual((await writerFor(io).load()).sourceOffsets, checkpoint(1));
+});
+
+test('sparse tombstones read only identity columns until an exact partition and key match', async () => {
+  const { io, files } = memoryFileIO();
+  let read = 0;
+  io.readRange = async (path, offset, length, size) => {
+    const data = files.get(path);
+    assert.equal(BigInt(data.length), size);
+    read += length;
+    return data.subarray(Number(offset), Number(offset) + length);
+  };
+  const writer = writerFor(io);
+  await writer.ensureSchema(schema);
+  const columns = ['cflt_key', 'partition'];
+  let state = 11;
+  const rows = Array.from({ length: 500 }, (_, i) => {
+    const data = Buffer.alloc(1024);
+    for (let j = 0; j < data.length; j++) {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      data[j] = state >>> 24;
+    }
+    return { cflt_key: 'a', partition: i * 2, value: data.toString('base64') };
+  });
+  const first = await writer.upsert(rows, [], columns, checkpoint(1));
+  const file = first.activeFiles[0];
+  assert.ok(file.size > 256 * 1024);
+  const untouched = await writer.upsert([], [{ cflt_key: 'a', partition: 901 }], columns, checkpoint(2));
+  assert.ok(read > 0 && read < file.size / 10, 'expected a narrow read, got ' + read + ' of ' + file.size);
+  assert.deepEqual(untouched.activeFiles, first.activeFiles);
+  read = 0;
+  const changed = await writer.upsert([], [rows.at(-1)], columns, checkpoint(3));
+  assert.ok(read >= file.size);
+  assert.deepEqual(await activeRows(io, changed), rows.slice(0, -1));
+  assert.deepEqual((await writerFor(io).load()).sourceOffsets, checkpoint(3));
+});
+
+test('a compacted Delta checkpoint resolves action names after JSON retention', async () => {
+  const { io, files } = memoryFileIO();
+  const writer = writerFor(io);
+  await writer.ensureSchema(schema);
+  const rows = [{ cflt_key: 'a', partition: 1, value: 'retained' }];
+  for (let i = 1; i <= 10; i++) await writer.append(i === 1 ? rows : [], checkpoint(i));
+  const path = location + '/_delta_log/00000000000000000010.checkpoint.parquet';
+  const actions = await decodeParquet(files.get(path), checkpointSchema);
+  const physical = {
+    ...checkpointSchema,
+    fields: checkpointSchema.fields.toReversed().map((field) => ({ ...field, id: field.id + 500 })),
+  };
+  files.set(path, encodeParquet(physical, actions));
+  for (let i = 0; i <= 10; i++) files.delete(logPath(i));
+  const loaded = await writerFor(io).load();
+  assert.deepEqual(loaded.sourceOffsets, checkpoint(10));
+  assert.deepEqual(await activeRows(io, loaded), rows);
 });
 
 test('Delta UPSERT packs new rows into small candidate files and preserves rows before late matches', async () => {
@@ -607,6 +815,30 @@ test('uses merge statistics to skip unrelated files and reads encoded URI paths'
     'new',
     'old',
   ]);
+});
+
+test('ambiguous merge statistics still replace the old Delta row', async (t) => {
+  for (const [reason, minimum] of [
+    ['repeated partition', '{"partition":0,"part\\u0069tion":1}'],
+    ['rounded partition', '{"partition":1.00000000000000001}'],
+  ]) {
+    await t.test(reason, async () => {
+      const { io, files } = memoryFileIO();
+      const writer = writerFor(io);
+      await writer.ensureSchema(schema);
+      const row = { cflt_key: 'a', partition: 0, value: 'old' };
+      const columns = ['cflt_key', 'partition'];
+      await writer.upsert([row], [], columns, checkpoint(1));
+      rewriteCommit(files, 1, (action) => {
+        if (action.add) {
+          action.add.stats = '{"minValues":' + minimum + ',"maxValues":{"partition":2}}';
+        }
+      });
+      const replacement = { ...row, value: 'new' };
+      const snapshot = await writerFor(io).upsert([replacement], [], columns, checkpoint(2));
+      assert.deepEqual(await activeRows(io, snapshot), [replacement]);
+    });
+  }
 });
 
 test('reads merge files with invalid partition statistics and preserves rows without keys', async () => {
@@ -1273,6 +1505,279 @@ test('recovers table initialization races and rejects repeated commit conflicts'
   assert.equal(conflicts, 5);
 });
 
+test('a competing table creator still gets the requested nullable schema before the first write', async () => {
+  const winner = memoryFileIO();
+  await writerFor(winner.io).ensureSchema(schema);
+  const { io, files } = memoryFileIO({
+    onWrite(path) {
+      if (path === logPath(0)) files.set(path, winner.files.get(path));
+    },
+  });
+  const writer = writerFor(io);
+  const ready = await writer.ensureSchema(schemaWithNote);
+  assert.deepEqual(
+    ready.schema.fields.map((field) => field.name),
+    ['cflt_key', 'partition', 'value', 'note'],
+  );
+  const row = { cflt_key: 'a', partition: 0, value: 'order', note: 'paid' };
+  const written = await writer.append([row], checkpoint(1));
+  assert.deepEqual(await activeRows(io, written), [row]);
+});
+
+test('a lost response to a schema commit recovers exactly one version', async () => {
+  let writes = 0;
+  const { io, files } = memoryFileIO({
+    onWrite(path, body) {
+      if (path === logPath(0) || !path.includes('/_delta_log/')) return;
+      files.set(path, body);
+      writes++;
+      throw Object.assign(new Error('lost acknowledgment'), { code: 'ECONNRESET' });
+    },
+  });
+  const writer = writerFor(io);
+  await writer.ensureSchema(schema);
+  const evolved = await writer.ensureSchema(schemaWithNote);
+  assert.equal(writes, 1);
+  assert.equal(evolved.version, 1n);
+  assert.deepEqual(evolved.schema, (await writerFor(io).load()).schema);
+});
+
+test('a confirmed lost response still produces the due Parquet checkpoint', async () => {
+  const { io, files } = memoryFileIO({
+    onWrite(path, body) {
+      if (path !== logPath(10)) return;
+      files.set(path, body);
+      throw new Error('lost acknowledgment');
+    },
+  });
+  const writer = writerFor(io);
+  await writer.ensureSchema(schema);
+  for (let n = 1; n <= 10; n++) await writer.append([], checkpoint(n));
+  assert.ok(files.has(location + '/_delta_log/00000000000000000010.checkpoint.parquet'));
+  for (let n = 0; n <= 10; n++) files.delete(logPath(n));
+  assert.equal((await writerFor(io).load()).sourceOffsets.get('orders\u00000').nextOffset, 10n);
+});
+
+for (const advanced of [false, true]) {
+  test(
+    'a replaced Delta log invalidates cached offsets' + (advanced ? ' with a newer tail' : ''),
+    async () => {
+      const old = memoryFileIO({ getFileVersion: true });
+      const worker = writerFor(old.io);
+      await worker.ensureSchema(schema);
+      await worker.append([{ cflt_key: 'old', partition: 0, value: 'old' }], checkpoint(8));
+      const replacement = memoryFileIO();
+      const other = writerFor(replacement.io);
+      await other.ensureSchema(schema);
+      await other.append([{ cflt_key: 'new', partition: 0, value: 'new' }], checkpoint(1));
+      if (advanced) await other.append([], checkpoint(2));
+      old.files.clear();
+      for (const [path, body] of replacement.files) old.files.set(path, body);
+      await assert.rejects(worker.load(), {
+        code: 'MATERIALIZATION_FAILED',
+        message: /changed|replaced/u,
+      });
+      await assert.rejects(worker.append([], checkpoint(9)), { code: 'MATERIALIZATION_FAILED' });
+      assert.deepEqual(old.files, replacement.files);
+      assert.equal(
+        (await writerFor(old.io).load()).sourceOffsets.get('orders\u00000').nextOffset,
+        advanced ? 2n : 1n,
+      );
+    },
+  );
+}
+
+for (const phase of ['loaded batch', 'covered offset', 'append upload', 'merge upload']) {
+  test('a table replacement blocks the old worker after ' + phase, async () => {
+    const replacement = memoryFileIO();
+    const other = writerFor(replacement.io);
+    await other.ensureSchema(schema);
+    await other.append([{ cflt_key: 'one', partition: 0, value: 'new' }], checkpoint(1));
+    let swapOnUpload = false;
+    const { io, files } = memoryFileIO({
+      onWrite(path) {
+        if (!swapOnUpload || !path.endsWith('.parquet')) return;
+        swapOnUpload = false;
+        replace();
+      },
+    });
+    function replace() {
+      files.clear();
+      for (const [path, body] of replacement.files) files.set(path, body);
+    }
+    const writer = writerFor(io);
+    await writer.ensureSchema(schema);
+    const loaded = await writer.append([{ cflt_key: 'old', partition: 0, value: 'old' }], checkpoint(3));
+    swapOnUpload = phase.endsWith('upload');
+    if (!swapOnUpload) replace();
+    const rows = [{ cflt_key: 'four', partition: 0, value: 'paid' }];
+    const offsets = checkpoint(phase === 'covered offset' ? 2 : 4);
+    const write =
+      phase === 'merge upload'
+        ? writer.upsert(rows, [], ['cflt_key', 'partition'], offsets)
+        : writer.append(rows, offsets, undefined, swapOnUpload ? undefined : loaded);
+    await assert.rejects(write, { code: 'MATERIALIZATION_FAILED', message: /changed|replaced/u });
+    assert.deepEqual(files, replacement.files);
+    assert.equal((await writerFor(io).load()).sourceOffsets.get('orders\u00000').nextOffset, 1n);
+  });
+}
+
+for (const changed of [0, 1]) {
+  test('a matching maintenance commit still checks retained Delta commit ' + changed, async () => {
+    const { io, files } = memoryFileIO();
+    const writer = writerFor(io);
+    await writer.ensureSchema(schema);
+    await writer.append([], checkpoint(8));
+    addCommit(files, 2, [{ commitInfo: { operation: 'OPTIMIZE' } }]);
+    const restarted = writerFor(io);
+    for (const worker of [writer, restarted]) assert.equal((await worker.load()).version, 2n);
+    rewriteCommit(files, changed, (action) => {
+      if (action.metaData) action.metaData.id = 'different-table';
+      if (action.txn?.appId === 'tableflow-source:orders:0') action.txn.version = 1;
+    });
+    for (const worker of [writer, restarted]) {
+      await assert.rejects(worker.load(), { code: 'MATERIALIZATION_FAILED', message: /changed/u });
+    }
+  });
+}
+
+test('a restart at a checkpoint reuses its retained JSON to verify subsequent polls', async () => {
+  let checkpointReads = 0;
+  const { io, files } = memoryFileIO({
+    onRead(path) {
+      if (path.endsWith('.checkpoint.parquet')) checkpointReads++;
+    },
+  });
+  const first = writerFor(io);
+  await first.ensureSchema(schema);
+  for (let n = 1; n <= 10; n++) await first.append([], checkpoint(n));
+  const restarted = writerFor(io);
+  assert.equal((await restarted.load()).version, 10n);
+  assert.equal((await restarted.load()).version, 10n);
+  assert.equal(checkpointReads, 1);
+  addCommit(files, 10, [{ txn: { appId: 'tableflow-source:orders:0', version: 1 } }]);
+  await assert.rejects(restarted.load(), { code: 'MATERIALIZATION_FAILED', message: /changed/u });
+});
+
+test('a worker can advance from a retired cached commit to a complete newer checkpoint', async () => {
+  const { io, files } = memoryFileIO();
+  const first = writerFor(io);
+  await first.ensureSchema(schema);
+  await first.append([], checkpoint(1));
+  const other = writerFor(io);
+  for (let n = 2; n <= 10; n++) await other.append([], checkpoint(n));
+  for (let n = 0; n <= 10; n++) files.delete(logPath(n));
+  assert.equal((await first.load()).sourceOffsets.get('orders\u00000').nextOffset, 10n);
+  assert.equal((await first.append([], checkpoint(11))).version, 11n);
+  assert.equal((await writerFor(io).load()).sourceOffsets.get('orders\u00000').nextOffset, 11n);
+});
+
+test('disjoint Delta retries reuse the staged append across log races', async () => {
+  let uploads = 0;
+  const { io, files } = memoryFileIO({
+    onWrite(path) {
+      if (path.endsWith('.parquet')) uploads++;
+      for (let n = 2; n <= 5; n++) {
+        if (path !== logPath(n)) continue;
+        addCommit(files, n, [{ txn: { appId: 'tableflow-source:orders:1', version: n } }]);
+        if (n % 2 === 0) throw new Error('concurrent commit');
+      }
+    },
+  });
+  const writer = writerFor(io);
+  await writer.ensureSchema(schema);
+  await writer.append([], checkpoint(1));
+  const row = { cflt_key: 'once', partition: 0, value: 'paid' };
+  const committed = await writer.append([row], checkpoint(2));
+  assert.equal(committed.version, 6n);
+  assert.equal(uploads, 1);
+  assert.deepEqual(await activeRows(io, committed), [row]);
+  const fresh = await writerFor(io).load();
+  assert.equal(fresh.sourceOffsets.get('orders\u00000').nextOffset, 2n);
+  assert.equal(fresh.sourceOffsets.get('orders\u00001').nextOffset, 5n);
+});
+
+test('a concurrent schema rollback requires revalidation before retrying a staged append', async () => {
+  const { io, files } = memoryFileIO({
+    onWrite(path) {
+      if (path === logPath(3)) addCommit(files, 3, [restoreAction(1), { metaData: initial.metadata }]);
+    },
+  });
+  const writer = writerFor(io);
+  const initial = await writer.ensureSchema(schema);
+  await writer.append([], checkpoint(1));
+  await writer.ensureSchema(schemaWithNote);
+  const row = { cflt_key: 'order', partition: 0, value: 'v', note: 'paid' };
+  await assert.rejects(writer.append([row], checkpoint(2)), {
+    code: 'MATERIALIZATION_FAILED',
+    retryable: true,
+    message: /schema changed/u,
+  });
+  assert.equal((await writer.load()).sourceOffsets.get('orders\u00000').nextOffset, 1n);
+  assert.equal([...files.keys()].filter((path) => path.endsWith('.parquet')).length, 0);
+  await writer.ensureSchema(schemaWithNote);
+  assert.deepEqual(await activeRows(io, await writer.append([row], checkpoint(2))), [row]);
+});
+
+test('a lost response followed by a failed confirmation stops automatic retries', async () => {
+  const { isRetryableMaterializationError } = await import('../dist/retry-policy.js');
+  let unavailable = false;
+  const { io, files } = memoryFileIO({
+    onWrite(path, body) {
+      if (path !== logPath(1)) return;
+      files.set(path, body);
+      unavailable = true;
+      throw Object.assign(new Error('connection reset'), { code: 'ECONNRESET' });
+    },
+    onRead() {
+      if (unavailable) throw Object.assign(new Error('read timed out'), { code: 'ETIMEDOUT' });
+    },
+  });
+  const writer = writerFor(io);
+  await writer.ensureSchema(schema);
+  const rows = [{ cflt_key: 'once', partition: 0, value: 'paid' }];
+  await assert.rejects(writer.append(rows, checkpoint(1)), (error) => {
+    assert.equal(error.code, 'MATERIALIZATION_FAILED');
+    assert.match(error.message, /outcome could not be confirmed/u);
+    assert.equal(isRetryableMaterializationError(error), false);
+    return true;
+  });
+  unavailable = false;
+  const recovered = await writerFor(io).append(rows, checkpoint(1));
+  assert.equal(recovered.version, 1n);
+  assert.deepEqual(await activeRows(io, recovered), rows);
+});
+
+test('a missing commit after a lost response keeps the write outcome unknown', async () => {
+  const { isRetryableMaterializationError } = await import('../dist/retry-policy.js');
+  let hidden = false;
+  const { io } = memoryFileIO({
+    onWrite(path, body, files) {
+      if (path !== logPath(2)) return;
+      files.set(path, body);
+      hidden = true;
+      throw Object.assign(new Error('connection reset'), { code: 'ECONNRESET' });
+    },
+    onRead(path) {
+      if (hidden && path === logPath(2))
+        throw Object.assign(new Error('not visible yet'), { code: 'ENOENT' });
+    },
+  });
+  const writer = writerFor(io);
+  await writer.ensureSchema(schema);
+  await writer.append([], checkpoint(1));
+  const rows = [{ cflt_key: 'once', partition: 0, value: 'paid' }];
+  await assert.rejects(writer.append(rows, checkpoint(2)), (error) => {
+    assert.equal(error.deltaCode, 'COMMIT_STATE_UNKNOWN');
+    assert.equal(isRetryableMaterializationError(error), false);
+    return true;
+  });
+  hidden = false;
+  const recovered = await writerFor(io).append(rows, checkpoint(2));
+  assert.equal(recovered.version, 2n);
+  assert.deepEqual(await activeRows(io, recovered), rows);
+});
+
 test('fails safely when a concurrent Delta writer advances only part of a batch', async () => {
   let raced = false;
   const storage = memoryFileIO({
@@ -1504,6 +2009,8 @@ test('rejects incomplete legacy checkpoints and malformed metadata offset summar
   const summaries = [
     ['{', /invalid JSON/u],
     ['{}', /must be an array/u],
+    ['[{"topic":"orders","partition":0,"nextOffset":"2","next\\u004fffset":"9"}]', /invalid JSON/u],
+    ['[{"topic":"orders","partition":1.00000000000000001,"nextOffset":"2"}]', /invalid coordinates/u],
     ['[{"topic":"orders","partition":-1,"nextOffset":"2"}]', /invalid coordinates/u],
     [
       '[{"topic":"orders","partition":0,"nextOffset":"2"},{"topic":"orders","partition":0,"nextOffset":"3"}]',
@@ -1511,6 +2018,15 @@ test('rejects incomplete legacy checkpoints and malformed metadata offset summar
     ],
   ];
   for (const [index, [encoded, message]] of summaries.entries()) {
+    await t.test('rejects legacy commit checkpoint ' + (index + 1), async () => {
+      const storage = memoryFileIO();
+      const writer = await legacyWriterFor(storage);
+      addCommit(storage.files, 1, [
+        { commitInfo: { userMetadata: encoded } },
+        { txn: { appId: 'tests:orders', version: 1 } },
+      ]);
+      await assert.rejects(writer.load(), { code: 'KAFKA_RECORD_INVALID', message });
+    });
     await t.test(`rejects metadata checkpoint ${index + 1}`, async () => {
       const storage = memoryFileIO();
       await writerFor(storage.io).ensureSchema(schema);
@@ -1528,6 +2044,161 @@ test('rejects incomplete legacy checkpoints and malformed metadata offset summar
       });
     });
   }
+});
+
+function restoreAction(version) {
+  return { commitInfo: { operation: 'RESTORE', operationParameters: { version: String(version) } } };
+}
+
+for (const target of [0, 1]) {
+  test('replaying a Delta RESTORE to version ' + target + ' survives another restart', async () => {
+    const { io, files } = memoryFileIO();
+    const writer = writerFor(io);
+    await writer.ensureSchema(schema);
+    const rows = ['first', 'second'].map((value) => ({ cflt_key: value, partition: 0, value }));
+    await writer.append([rows[0]], checkpoint(1));
+    const before = await writer.append([rows[1]], checkpoint(2));
+    addCommit(files, 3, [
+      restoreAction(target),
+      ...before.activeFiles.slice(target).map(({ path }) => ({ remove: { path, dataChange: true } })),
+    ]);
+    const restored = await writer.load();
+    assert.deepEqual(await activeRows(io, restored), rows.slice(0, target));
+    assert.equal(restored.sourceOffsets.get('orders\u00000').nextOffset, BigInt(target));
+    const replay = rows.slice(target);
+    await writer.append(replay, checkpoint(2));
+
+    // The replay ended exactly at the pre-restore offset. Retrying it after a
+    // cold start must reuse the same version, even before a Parquet checkpoint.
+    const fresh = writerFor(io);
+    assert.equal((await fresh.load()).sourceOffsets.get('orders\u00000').nextOffset, 2n);
+    const retry = await fresh.append(replay, checkpoint(2));
+    assert.equal(retry.version, 4n);
+    assert.deepEqual(await activeRows(io, retry), rows);
+  });
+}
+
+test('an empty external restore target still needs a verified Kafka checkpoint', async () => {
+  const { io, files } = memoryFileIO();
+  const writer = writerFor(io);
+  await writer.ensureSchema(schema);
+  rewriteCommit(files, 0, (action) => {
+    if (action.metaData) action.metaData.configuration = {};
+  });
+  await writerFor(io).append([], checkpoint(1));
+  addCommit(files, 2, [restoreAction(0)]);
+  await assert.rejects(writerFor(io).load(), {
+    code: 'MATERIALIZATION_FAILED',
+    message: /RESTORE target version 0 has no complete Kafka checkpoint/u,
+  });
+});
+
+const schemaWithNote = defineSchema([
+  { name: 'cflt_key', type: 'string', required: true },
+  { name: 'partition', type: 'int', required: true },
+  { name: 'value', type: 'string', required: false },
+  { name: 'note', type: 'string', required: false },
+]);
+
+test('a metadata rollback survives a schema checkpoint and replays the next missing row', async () => {
+  const { io, files } = memoryFileIO();
+  const writer = writerFor(io);
+  const initial = await writer.ensureSchema(schema);
+  const row = (n) => ({ cflt_key: String(n), partition: 0, value: String(n) });
+  for (let n = 1; n <= 8; n++) {
+    const positions = n === 8 ? new Map([...checkpoint(n), ...checkpoint(4, 'orders', 1)]) : checkpoint(n);
+    await writer.append([row(n)], positions);
+  }
+  const before = await writer.load();
+  const metadata = structuredClone(initial.metadata);
+  metadata.configuration['tableflow.kafka.offsets'] = '[{"topic":"orders","partition":0,"nextOffset":"1"}]';
+  addCommit(files, 9, [
+    { commitInfo: { operation: 'WRITE' } },
+    { metaData: metadata },
+    ...before.activeFiles.slice(1).map(({ path }) => ({ remove: { path, dataChange: true } })),
+  ]);
+  const offset = (snapshot) => snapshot.sourceOffsets.get('orders\u00000').nextOffset;
+  assert.equal(offset(await writerFor(io).load()), 1n);
+  const evolved = await writer.ensureSchema(schemaWithNote);
+  assert.equal(offset(evolved), 1n);
+  const cold = await writerFor(io).load();
+  assert.equal(offset(cold), 1n);
+  // This partition first appeared after the restored version.
+  assert.equal(cold.sourceOffsets.get('orders\u00001').nextOffset, 0n);
+
+  // A schema checkpoint must stand on its own after the JSON log is compacted.
+  for (let n = 0; n <= 10; n++) files.delete(logPath(n));
+  const fresh = writerFor(io);
+  assert.equal(offset(await fresh.load()), 1n);
+  const replay = await fresh.append([row(2)], checkpoint(2));
+  assert.equal(replay.version, 11n);
+  assert.equal(offset(replay), 2n);
+  assert.deepEqual(
+    (await activeRows(io, replay)).map((item) => item.value),
+    ['1', '2'],
+  );
+});
+
+test('a legacy schema checkpoint recovers metadata offsets over stale transactions', async () => {
+  const { io, files } = memoryFileIO();
+  const writer = writerFor(io);
+  const initial = await writer.ensureSchema(schema);
+  const prior = await writer.append([], checkpoint(8));
+  const metadata = structuredClone(initial.metadata);
+  metadata.configuration['tableflow.kafka.offsets'] = '[{"topic":"orders","partition":0,"nextOffset":"1"}]';
+  addCommit(files, 2, [{ metaData: metadata }]);
+  const evolved = await writer.ensureSchema(schemaWithNote);
+  // Earlier releases updated the offset property on schema changes and
+  // copied the previous transaction rows into the Parquet checkpoint.
+  addCommit(files, 3, [
+    { commitInfo: { engineInfo: 'tableflow', operation: 'UPDATE SCHEMA' } },
+    { metaData: evolved.metadata },
+  ]);
+  addCheckpoint(files, 3, [
+    { metaData: evolved.metadata },
+    { protocol: evolved.protocol },
+    ...prior.transactions.map((txn) => ({ txn })),
+  ]);
+  const fresh = await writerFor(io).load();
+  assert.equal(fresh.sourceOffsets.get('orders\u00000').nextOffset, 1n);
+  assert.equal(fresh.sourceTxnOffsets.get('orders\u00000').nextOffset, 8n);
+});
+
+test('an idle partition keeps its restored offset through schema evolution and checkpoint compaction', async () => {
+  const { io, files } = memoryFileIO();
+  const writer = writerFor(io);
+  await writer.ensureSchema(schema);
+  const positions = (n) => new Map([...checkpoint(n), ...checkpoint(n, 'orders', 1)]);
+  await writer.append([], positions(1));
+  await writer.append([], positions(2));
+  addCommit(files, 3, [restoreAction(1)]);
+  await writer.ensureSchema(schemaWithNote);
+  for (let n = 2; n <= 7; n++) await writer.append([], checkpoint(n));
+  assert.ok(files.has(`${location}/_delta_log/00000000000000000010.checkpoint.parquet`));
+  for (let n = 0; n <= 10; n++) files.delete(logPath(n));
+  const fresh = await writerFor(io).load();
+  assert.equal(fresh.sourceOffsets.get('orders\u00000').nextOffset, 7n);
+  assert.equal(fresh.sourceOffsets.get('orders\u00001').nextOffset, 1n);
+});
+
+test('a chain of Delta restores reads each historical target at most once per load', async () => {
+  let reads = 0;
+  const { io, files } = memoryFileIO({
+    onRead(path) {
+      if (path === logPath(0)) reads++;
+    },
+  });
+  const writer = writerFor(io);
+  await writer.ensureSchema(schema);
+  await writer.append([], checkpoint(1));
+  await writer.append([], checkpoint(2));
+  for (let version = 3; version <= 15; version++) {
+    addCommit(files, version, [restoreAction(version - 2)]);
+  }
+  reads = 0;
+  const fresh = await writerFor(io).load();
+  assert.equal(fresh.sourceOffsets.get('orders\u00000').nextOffset, 1n);
+  assert.ok(reads <= 14, 'one current load and at most thirteen historical targets, got ' + reads);
 });
 
 test('detects a concurrent rollback of the Delta source checkpoint', async () => {
@@ -2164,4 +2835,48 @@ test('Delta UPSERT waits for sibling uploads and cleans up the whole failed grou
     (await activeRows(io, snapshot)).sort((a, b) => Number(a.value) - Number(b.value)),
     rows,
   );
+});
+
+test('a loaded checkpoint must still cover a replay after a later Delta restore', async () => {
+  const { io, files } = memoryFileIO();
+  const writer = writerFor(io);
+  await writer.ensureSchema(schema);
+  await writer.append([], checkpoint(1));
+  const before = await writer.append([], checkpoint(4));
+  addCommit(files, 3, [restoreAction(1)]);
+  const row = { cflt_key: 'two', partition: 0, value: 'replay' };
+  await assert.rejects(writer.append([row], checkpoint(2), undefined, before), {
+    code: 'MATERIALIZATION_FAILED',
+    message: /reload/u,
+  });
+  const actual = await writerFor(io).load();
+  assert.equal(actual.version, 3n);
+  assert.deepEqual(actual.sourceOffsets, checkpoint(1));
+  const replay = await writer.append([row], checkpoint(2), undefined, actual);
+  assert.deepEqual(await activeRows(io, replay), [row]);
+  addCommit(files, 5, [{ commitInfo: { operation: 'OPTIMIZE' } }]);
+  const covered = await writer.append([row], checkpoint(2), undefined, replay);
+  assert.equal(covered.version, 5n);
+  assert.deepEqual(await activeRows(io, covered), [row]);
+});
+
+test('an idle poll reads the next commit alongside retained history', async () => {
+  const pending = new Set();
+  let overlap = false;
+  let checking = false;
+  const { io } = memoryFileIO({
+    async onRead(path) {
+      if (!checking || !path.endsWith('.json')) return;
+      pending.add(path);
+      if (pending.has(logPath(1)) && pending.has(logPath(2))) overlap = true;
+      await new Promise((resolve) => setImmediate(resolve));
+      pending.delete(path);
+    },
+  });
+  const writer = writerFor(io);
+  await writer.ensureSchema(schema);
+  await writer.append([], checkpoint(1));
+  checking = true;
+  assert.equal((await writer.load()).version, 1n);
+  assert.equal(overlap, true);
 });

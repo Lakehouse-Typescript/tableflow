@@ -23,6 +23,9 @@ Options:
   --config <path>  Read the materializer configuration from a JSON file
   -h, --help       Show this help
   -v, --version    Show the installed version
+
+Example:
+  tableflow --config ./tableflow.json
 `;
 
 function parseCliArguments(argv: readonly string[]) {
@@ -37,7 +40,8 @@ function parseCliArguments(argv: readonly string[]) {
     }).values;
   } catch (error) {
     // Node reports the argument at fault first, sometimes with advice after it.
-    if (error instanceof Error) error.message = `${error.message.split(/\. |\n/u)[0]}\n${usage}`;
+    if (error instanceof Error)
+      error.message = `${error.message.split(/\. |\n/u)[0]}\n${usage}\nRun tableflow --help for usage.`;
     throw error;
   }
 }

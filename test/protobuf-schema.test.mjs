@@ -396,6 +396,81 @@ test('normalizes Protobuf JSON values, map keys, and implicit defaults', () => {
   assert.deepEqual([...defaultValue.payload], []);
 });
 
+test('distinct 64-bit Protobuf map keys survive nested decoding even when their bytes spell digits', () => {
+  const schema = compile(`syntax = "proto3"; message Order {
+    message Line { map<fixed64, string> labels = 1; map<sfixed64, string> codes = 2; }
+    repeated Line lines = 1;
+  }`);
+  const entry = (field, id, label) => {
+    const bytes = Buffer.alloc(8);
+    bytes.writeBigUInt64LE(BigInt.asUintN(64, id));
+    return [field * 8 + 2, 12, 9, ...bytes, 18, 1, label.charCodeAt(0)];
+  };
+  const digits = Buffer.from('12345678').readBigUInt64LE();
+  const line = [
+    ...entry(1, digits, 'A'),
+    ...entry(1, 12345678n, 'B'),
+    ...entry(1, (1n << 64n) - 1n, 'C'),
+    ...entry(2, -(1n << 63n), 'D'),
+    ...entry(2, digits, 'E'),
+    ...entry(2, 12345678n, 'F'),
+  ];
+  const bytes = Buffer.from([0, 0, 0, 0, 1, 0, 10, line.length, ...line]);
+  const [decoded] = decodeConfluentProtobuf(bytes, schema, true).value.lines;
+  assert.deepEqual(
+    decoded.labels,
+    new Map([
+      [digits, 'A'],
+      [12345678n, 'B'],
+      [(1n << 64n) - 1n, 'C'],
+    ]),
+  );
+  assert.deepEqual(
+    decoded.codes,
+    new Map([
+      [-(1n << 63n), 'D'],
+      [digits, 'E'],
+      [12345678n, 'F'],
+    ]),
+  );
+});
+
+test('Protobuf presence preserves implicit defaults, selected oneofs and empty wrappers', () => {
+  const compiled = compile(`syntax="proto3"; message Row {
+    message Details { optional string name=1; int64 count=2; }
+    Details details=1; optional int64 id=2; oneof choice { bool flag=3; string description=4; }
+    google.protobuf.Int64Value lower=5; google.protobuf.UInt64Value upper=6;
+    google.protobuf.StringValue label=7; repeated int32 items=8; map<string, string> labels=9;
+  }`);
+  const type = compiled.root.lookupType('Row');
+  const absent = decodeConfluentProtobuf(Buffer.alloc(0), compiled, false, true).value;
+  assert.deepEqual(absent, { items: [], labels: new Map() });
+  const bytes = type
+    .encode(
+      type.fromObject({
+        details: {},
+        id: '0',
+        flag: false,
+        label: {},
+        lower: { value: '-9223372036854775808' },
+        upper: { value: '18446744073709551615' },
+      }),
+    )
+    .finish();
+  const decoded = decodeConfluentProtobuf(bytes, compiled, false, true).value;
+  assert.deepEqual(decoded, {
+    details: { count: 0n },
+    id: 0n,
+    flag: false,
+    label: '',
+    items: [],
+    labels: new Map(),
+    lower: -(1n << 63n),
+    upper: (1n << 64n) - 1n,
+  });
+  assert.equal(decodeConfluentProtobuf(bytes, compiled, false).value.details.name, null);
+});
+
 test('rejects invalid Protobuf JSON variants, maps, and required values', () => {
   const variants = compile(`syntax = "proto3"; package variants;
     import "google/protobuf/struct.proto";
@@ -414,45 +489,45 @@ test('rejects invalid Protobuf JSON variants, maps, and required values', () => 
     });
   }
 
-  const originalToObject = type.toObject;
+  const originalDecode = type.decode;
   try {
-    type.toObject = () => ({ structure: { fields: [] } });
+    type.decode = () => ({ structure: { fields: [] } });
     assert.throws(() => decodeConfluentProtobuf(Uint8Array.of(), variants, false), {
       code: 'KAFKA_RECORD_INVALID',
       message: /Struct fields are invalid/u,
     });
-    type.toObject = () => ({ list: { values: 'not-an-array' } });
+    type.decode = () => ({ list: { values: 'not-an-array' } });
     assert.throws(() => decodeConfluentProtobuf(Uint8Array.of(), variants, false), {
       code: 'KAFKA_RECORD_INVALID',
       message: /ListValue values are invalid/u,
     });
-    type.toObject = () => ({ counts: [] });
+    type.decode = () => ({ counts: [] });
     assert.throws(() => decodeConfluentProtobuf(Uint8Array.of(), variants, false), {
       code: 'KAFKA_RECORD_INVALID',
       message: /map field 'counts' is invalid/u,
     });
-    type.toObject = () => ({ counts: { invalid: 'x' } });
+    type.decode = () => ({ counts: { invalid: 'x' } });
     assert.throws(() => decodeConfluentProtobuf(Uint8Array.of(), variants, false), {
       code: 'KAFKA_RECORD_INVALID',
       message: /map key 'invalid' is invalid/u,
     });
-    type.toObject = () => ({ tags: 'not-an-array' });
+    type.decode = () => ({ tags: 'not-an-array' });
     assert.throws(() => decodeConfluentProtobuf(Uint8Array.of(), variants, false), {
       code: 'KAFKA_RECORD_INVALID',
       message: /repeated field 'tags' is invalid/u,
     });
-    type.toObject = () => [];
+    type.decode = () => [];
     assert.throws(() => decodeConfluentProtobuf(Uint8Array.of(), variants, false), {
       code: 'KAFKA_RECORD_INVALID',
       message: /did not decode to an object/u,
     });
-    type.toObject = () => ({ value: [] });
+    type.decode = () => ({ value: [] });
     assert.throws(() => decodeConfluentProtobuf(Uint8Array.of(), variants, false), {
       code: 'KAFKA_RECORD_INVALID',
       message: /JSON value value is invalid/u,
     });
   } finally {
-    type.toObject = originalToObject;
+    type.decode = originalDecode;
   }
 
   const required = compile('syntax = "proto2"; package required; message Value { required string id = 1; }');

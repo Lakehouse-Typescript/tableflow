@@ -171,13 +171,23 @@ function selectProtobufMessage(
       );
     }
   }
+  return { messageType: unframedMessageType(schema), payload: input };
+}
+
+function unframedMessageType(schema: CompiledProtobufSchema): protobuf.Type {
   const messageTypes = namespaceAt(schema.root, schema.packageName)
     .nestedArray.filter((item): item is protobuf.Type => item instanceof protobuf.Type)
     .slice(0, schema.topLevelMessageCount);
   if (messageTypes.length !== 1) {
     throw schemaError('Unframed Protobuf data needs a schema with exactly one top-level message');
   }
-  return { messageType: messageTypes[0]!, payload: input };
+  return messageTypes[0]!;
+}
+
+export function defaultProtobufRecord(schema: CompiledProtobufSchema): ProtobufMessageSchema | undefined {
+  if (schema.topLevelMessageCount !== 1) return undefined;
+  const type = unframedMessageType(schema);
+  return wellKnownScalarType(wellKnownType(type)) === undefined ? describeProtobufMessage(type) : undefined;
 }
 
 export function protobufMessageIsRecord(
@@ -390,8 +400,20 @@ function describeProtobufMessage(messageType: protobuf.Type): ProtobufMessageSch
 
 function enumName(field: FieldBase, value: unknown): unknown {
   if (!(field.resolvedType instanceof protobuf.Enum) || typeof value !== 'number') return value;
-  const name = Object.entries(field.resolvedType.values).find(([, id]) => id === value)?.[0];
-  return name ?? String(value);
+  return field.resolvedType.valuesById[value] ?? String(value);
+}
+
+function longValue(value: unknown): bigint {
+  if (typeof value === 'bigint') return value;
+  if (
+    typeof value === 'object' &&
+    value !== null &&
+    'toBigInt' in value &&
+    typeof value.toBigInt === 'function'
+  ) {
+    return value.toBigInt() as bigint;
+  }
+  return BigInt(String(value));
 }
 
 function defaultValue(field: Field): unknown {
@@ -400,7 +422,7 @@ function defaultValue(field: Field): unknown {
     return Uint8Array.from(field.defaultValue as number[]);
   }
   if (field.long && field.defaultValue !== undefined && field.defaultValue !== null) {
-    return BigInt(String(field.defaultValue));
+    return longValue(field.defaultValue);
   }
   return field.defaultValue;
 }
@@ -411,24 +433,24 @@ function jsonValue(value: unknown, kind: 'struct' | 'value' | 'list' = 'value'):
   }
   const record = value as Record<string, unknown>;
   if (kind === 'value') {
-    if ('nullValue' in record) {
+    if (Object.hasOwn(record, 'nullValue')) {
       const nullValue = record['nullValue'];
       if (nullValue !== 'NULL_VALUE' && nullValue !== 0 && nullValue !== '0') {
         throw new TableflowError('KAFKA_RECORD_INVALID', 'Protobuf JSON Value has an invalid null variant');
       }
       return null;
     }
-    if ('numberValue' in record) {
+    if (Object.hasOwn(record, 'numberValue')) {
       const number = record['numberValue'];
       if (typeof number !== 'number' || !Number.isFinite(number)) {
         throw new TableflowError('KAFKA_RECORD_INVALID', 'Protobuf JSON Value has an invalid number variant');
       }
       return number;
     }
-    if ('stringValue' in record) return record['stringValue'];
-    if ('boolValue' in record) return record['boolValue'];
-    if ('structValue' in record) return jsonValue(record['structValue'], 'struct');
-    if ('listValue' in record) return jsonValue(record['listValue'], 'list');
+    if (Object.hasOwn(record, 'stringValue')) return record['stringValue'];
+    if (Object.hasOwn(record, 'boolValue')) return record['boolValue'];
+    if (Object.hasOwn(record, 'structValue')) return jsonValue(record['structValue'], 'struct');
+    if (Object.hasOwn(record, 'listValue')) return jsonValue(record['listValue'], 'list');
     throw new TableflowError('KAFKA_RECORD_INVALID', 'Protobuf JSON Value has no selected variant');
   }
   if (kind === 'struct') {
@@ -455,7 +477,7 @@ function normalizeWellKnown(type: protobuf.Type, value: unknown): unknown {
   if (name === 'Timestamp' || name === 'Duration') {
     if (typeof value !== 'object' || value === null || Array.isArray(value)) return value;
     const record = value as Record<string, unknown>;
-    const seconds = BigInt(String(record['seconds'] ?? 0));
+    const seconds = longValue(record['seconds'] ?? 0);
     const nanos = BigInt(Number(record['nanos'] ?? 0));
     if (name === 'Timestamp') {
       if (
@@ -486,9 +508,11 @@ function normalizeWellKnown(type: protobuf.Type, value: unknown): unknown {
   if (name?.endsWith('Value')) {
     if (typeof value !== 'object' || value === null || Array.isArray(value)) return value;
     const record = value as Record<string, unknown>;
-    if (record['value'] !== undefined) return record['value'];
     const valueField = type.fields['value'];
     if (!valueField) return null;
+    if (Object.hasOwn(record, 'value')) {
+      return valueField.long ? longValue(record['value']) : record['value'];
+    }
     const fallback = defaultValue(valueField);
     return valueField.bytes && Array.isArray(fallback) ? Uint8Array.from(fallback) : fallback;
   }
@@ -504,8 +528,12 @@ function normalizedMapKey(key: string, field: MapField): unknown {
     field.keyType === 'sint64' ||
     field.keyType === 'fixed64' ||
     field.keyType === 'sfixed64'
-  )
-    return BigInt(key);
+  ) {
+    // The binary decoder stores 64-bit map keys as eight raw bytes. Even a
+    // sequence of eight ASCII digits represents bits, not a decimal spelling.
+    const unsigned = field.keyType === 'uint64' || field.keyType === 'fixed64';
+    return key.length === 8 ? longValue(protobuf.util.longFromHash(key, unsigned)) : BigInt(key);
+  }
   if (field.keyType === 'string') return key;
   const numeric = Number(key);
   if (!Number.isFinite(numeric)) {
@@ -514,16 +542,19 @@ function normalizedMapKey(key: string, field: MapField): unknown {
   return numeric;
 }
 
-function normalizeMessage(type: protobuf.Type, value: unknown): Record<string, unknown> {
+function normalizeMessage(
+  type: protobuf.Type,
+  value: unknown,
+  suppliedOnly: boolean,
+): Record<string, unknown> {
+  const special = normalizeWellKnown(type, value);
+  if (special !== undefined) return special as Record<string, unknown>;
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     throw new TableflowError(
       'KAFKA_RECORD_INVALID',
       `Protobuf message '${type.fullName}' did not decode to an object`,
     );
   }
-  const special = normalizeWellKnown(type, value);
-  if (special !== undefined) return special as Record<string, unknown>;
-
   const input = value as Record<string, unknown>;
   const output: Record<string, unknown> = {};
   for (const field of type.fieldsArray) {
@@ -560,23 +591,21 @@ function normalizeMessage(type: protobuf.Type, value: unknown): Record<string, u
           );
         }
         fieldValue = field.hasPresence ? null : defaultValue(field);
+        if (suppliedOnly && fieldValue === null) continue;
       }
-      setRecordValue(output, field.name, fieldValue === null ? null : normalizeFieldValue(field, fieldValue));
+      setRecordValue(output, field.name, normalizeFieldValue(field, fieldValue, suppliedOnly));
     }
   }
   return output;
 }
 
-function normalizeFieldValue(field: FieldBase, value: unknown): unknown {
+function normalizeFieldValue(field: FieldBase, value: unknown, suppliedOnly = false): unknown {
   if (value === null || value === undefined) return value ?? null;
   const resolved = field.resolvedType;
   if (resolved instanceof protobuf.Enum) return enumName(field, value);
-  if (resolved instanceof protobuf.Type) {
-    const special = normalizeWellKnown(resolved, value);
-    return special === undefined ? normalizeMessage(resolved, value) : special;
-  }
+  if (resolved instanceof protobuf.Type) return normalizeMessage(resolved, value, suppliedOnly);
   if (field.type === 'uint64' || field.type === 'fixed64') return String(value);
-  if (field.long) return BigInt(String(value));
+  if (field.long) return longValue(value);
   return value;
 }
 
@@ -584,22 +613,15 @@ export function decodeConfluentProtobuf(
   input: Uint8Array,
   schema: CompiledProtobufSchema,
   framed: boolean,
+  suppliedOnly = false,
 ): DecodedProtobufRecord {
   const { messageType, payload } = selectProtobufMessage(input, schema, framed);
 
   try {
     const decoded = messageType.decode(payload);
-    const value = messageType.toObject(decoded, {
-      longs: BigInt,
-      enums: String,
-      bytes: Uint8Array,
-      arrays: true,
-      objects: true,
-      oneofs: true,
-    });
     return {
       ...describeProtobufMessage(messageType),
-      value: normalizeMessage(messageType, value),
+      value: normalizeMessage(messageType, decoded, suppliedOnly),
     };
   } catch (cause) {
     if (cause instanceof TableflowError) throw cause;

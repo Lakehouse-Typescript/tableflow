@@ -324,3 +324,35 @@ test('normalizes named records, exact decimals, UUIDs, temporal units, and Maps'
     message: /must be an object/u,
   });
 });
+
+test('a projected Avro key resolves named types from the whole image and follows schema changes', () => {
+  const image = (logicalType) => ({
+    type: 'record',
+    name: 'Order',
+    namespace: 'shop',
+    fields: [
+      {
+        name: 'other',
+        type: {
+          type: 'record',
+          name: 'Stamp',
+          fields: [{ name: 'at', type: { type: 'long', logicalType } }],
+        },
+      },
+      { name: 'key', type: ['null', 'Stamp'] },
+      { name: 'unrelated', type: { type: 'string', logicalType: 'uuid' } },
+    ],
+  });
+  const millis = image('timestamp-millis');
+  const micros = image('timestamp-micros');
+  const before = { other: { at: 8n }, key: { at: 4n }, unrelated: 'ignored' };
+  for (const [schema, at] of [
+    [millis, 4000n],
+    [micros, 4n],
+    [millis, 4000n],
+  ]) {
+    assert.deepEqual(normalizeAvroRecord(before, schema, ['key']), { key: { at } });
+    assert.deepEqual(normalizeAvroRecord({ key: null }, schema, ['key']), { key: null });
+    assert.throws(() => normalizeAvroRecord(before, schema), { code: 'KAFKA_RECORD_INVALID' });
+  }
+});

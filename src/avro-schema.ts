@@ -388,7 +388,15 @@ function canonicalType(type: TypeDefinition): unknown {
 interface AvroNormalizationContext {
   namespace: string;
   namedSchemas: Map<string, AvroObject>;
+  preserveMaps?: boolean;
 }
+
+// Registry schemas are reused for a batch and replaced on evolution. Keep
+// their resolved names and delete projections only as long as the schema.
+const normalizationContexts = new WeakMap<
+  Record<string, unknown>,
+  AvroNormalizationContext & { fields?: Map<string, unknown> }
+>();
 
 function collectNamedSchemas(input: unknown, namespace: string, namedSchemas: Map<string, AvroObject>): void {
   if (Array.isArray(input)) {
@@ -517,9 +525,10 @@ function normalizeValue(value: unknown, input: unknown, context: AvroNormalizati
   }
   if (type === 'map' && schema && typeof value === 'object') {
     const entries = value instanceof Map ? [...value.entries()] : Object.entries(value);
-    return Object.fromEntries(
-      entries.map(([key, item]) => [key, normalizeValue(item, schema.values, childContext)]),
+    const normalized = entries.map(
+      ([key, item]) => [key, normalizeValue(item, schema.values, childContext)] as const,
     );
+    return context.preserveMaps ? new Map(normalized) : Object.fromEntries(normalized);
   }
   return value;
 }
@@ -527,13 +536,30 @@ function normalizeValue(value: unknown, input: unknown, context: AvroNormalizati
 export function normalizeAvroRecord(
   value: unknown,
   schema: Record<string, unknown>,
+  selected?: readonly string[],
 ): Record<string, unknown> {
-  const name = avroTypeName(schema as AvroObject, '');
-  const context: AvroNormalizationContext = {
-    namespace: name?.namespace ?? (typeof schema['namespace'] === 'string' ? schema['namespace'] : ''),
-    namedSchemas: new Map(),
-  };
-  collectNamedSchemas(schema, context.namespace, context.namedSchemas);
+  let context = normalizationContexts.get(schema);
+  if (!context) {
+    const name = avroTypeName(schema as AvroObject, '');
+    context = {
+      namespace: name?.namespace ?? (typeof schema['namespace'] === 'string' ? schema['namespace'] : ''),
+      namedSchemas: new Map(),
+    };
+    collectNamedSchemas(schema, context.namespace, context.namedSchemas);
+    normalizationContexts.set(schema, context);
+  }
+  if (selected && typeof value === 'object' && value !== null && !Array.isArray(value)) {
+    const types = (context.fields ??= new Map(
+      (schema['fields'] as AvroField[]).map((field) => [field.name, field.type]),
+    ));
+    const projection = { ...context, preserveMaps: true };
+    const result: Record<string, unknown> = {};
+    for (const name of selected) {
+      const item = getRecordValue(value as Record<string, unknown>, name);
+      setRecordValue(result, name, normalizeValue(item, types.get(name), projection));
+    }
+    return result;
+  }
   const normalized = normalizeValue(value, schema, context);
   if (typeof normalized !== 'object' || normalized === null || Array.isArray(normalized)) {
     throw new TableflowError('KAFKA_RECORD_INVALID', 'Avro record value must be an object');

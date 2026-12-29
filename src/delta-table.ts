@@ -1,5 +1,7 @@
-import { randomUUID } from 'node:crypto';
-import { decodeParquet, decodeParquetFile, encodeParquet } from 'iceberg-typescript/parquet';
+import { hash, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { decodeParquetFile, encodeParquet, type RangeFile } from 'iceberg-typescript/parquet';
+import { deltaParquetByName } from './delta-parquet.js';
 import type { IcebergType as NativeIcebergType, Schema as NativeSchema } from 'iceberg-typescript';
 import type { IcebergType, Schema } from './schema-types.js';
 import type { WritableFileIO } from 'iceberg-typescript/storage';
@@ -138,6 +140,10 @@ interface BuiltActions {
   stagedPaths: string[];
 }
 
+// A RESTORE can target a version which itself contains earlier restores.
+// Keep only the verified positions for each target during one log replay.
+type RestoreHistory = Map<bigint, ReadonlyMap<string, DeltaSourceOffset>>;
+
 class DeltaCheckpointError extends Error {
   constructor(version: bigint, cause: unknown) {
     super(`Delta version ${version} committed, but its checkpoint could not be written`, { cause });
@@ -163,6 +169,13 @@ function logError(message: string, cause?: unknown, retryable = false): Tableflo
     ...(cause instanceof Error && { cause }),
     retryable,
   });
+}
+
+function unknownCommit(operation: string, cause: unknown): TableflowError {
+  return Object.assign(
+    logError(`Delta ${operation.toLowerCase()} commit failed; its outcome could not be confirmed`, cause),
+    { deltaCode: 'COMMIT_STATE_UNKNOWN' },
+  );
 }
 
 function decodeUtf8(input: Uint8Array, label: string): string {
@@ -252,13 +265,19 @@ function isDeltaLong(value: unknown): boolean {
 }
 
 function sourceTransactionActions(
-  persisted: ReadonlyMap<string, DeltaSourceOffset>,
+  snapshot: DeltaTableSnapshot,
   next: ReadonlyMap<string, DeltaSourceOffset>,
 ): Record<string, unknown>[] {
   return [...next.values()]
-    .filter(
-      (offset) => persisted.get(offsetKey(offset.topic, offset.partition))?.nextOffset !== offset.nextOffset,
-    )
+    .filter((offset) => {
+      const key = offsetKey(offset.topic, offset.partition);
+      // A RESTORE rewinds the active offsets while Delta retains the old
+      // transactions. JSON replay and Parquet checkpoints must agree again.
+      return (
+        snapshot.sourceTxnOffsets.get(key)?.nextOffset !== offset.nextOffset ||
+        snapshot.sourceOffsets.get(key)?.nextOffset !== offset.nextOffset
+      );
+    })
     .sort((left, right) => left.topic.localeCompare(right.topic) || left.partition - right.partition)
     .map((offset) => ({
       txn: {
@@ -444,46 +463,13 @@ function checkpointCovers(
   return true;
 }
 
-function mergeOffsetCheckpoint(target: Map<string, DeltaSourceOffset>, encoded: unknown): void {
-  if (typeof encoded !== 'string') return;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(encoded) as unknown;
-  } catch (cause) {
-    throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta source checkpoint is invalid JSON', { cause });
-  }
-  if (!Array.isArray(parsed)) {
-    throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta source checkpoint must be an array');
-  }
-  for (const value of parsed) {
-    const item = object(value);
-    if (
-      typeof item?.['topic'] !== 'string' ||
-      !Number.isSafeInteger(item['partition']) ||
-      (item['partition'] as number) < 0 ||
-      typeof item['nextOffset'] !== 'string' ||
-      !/^\d+$/u.test(item['nextOffset'])
-    ) {
-      throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta source checkpoint has invalid coordinates');
-    }
-    const offset: DeltaSourceOffset = {
-      topic: item['topic'],
-      partition: item['partition'] as number,
-      nextOffset: BigInt(item['nextOffset']),
-    };
-    const key = offsetKey(offset.topic, offset.partition);
-    const previous = target.get(key);
-    if (!previous || offset.nextOffset > previous.nextOffset) target.set(key, offset);
-  }
-}
-
-function replaceOffsetCheckpoint(target: Map<string, DeltaSourceOffset>, encoded: unknown): void {
+function decodeOffsetCheckpoint(encoded: unknown): Map<string, DeltaSourceOffset> {
   if (typeof encoded !== 'string') {
     throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta source checkpoint must be a string');
   }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(encoded) as unknown;
+    parsed = parseLosslessJson(encoded);
   } catch (cause) {
     throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta source checkpoint is invalid JSON', { cause });
   }
@@ -517,15 +503,39 @@ function replaceOffsetCheckpoint(target: Map<string, DeltaSourceOffset>, encoded
     }
     offsets.set(key, offset);
   }
+  return offsets;
+}
+
+function replaceOffsetCheckpoint(target: Map<string, DeltaSourceOffset>, encoded: unknown): void {
+  const offsets = decodeOffsetCheckpoint(encoded);
   target.clear();
   for (const [key, offset] of offsets) target.set(key, offset);
 }
 
-function mergeSourceOffsets(
-  current: ReadonlyMap<string, DeltaSourceOffset>,
-  next: ReadonlyMap<string, DeltaSourceOffset>,
-): Map<string, DeltaSourceOffset> {
-  const merged = new Map(current);
+function mergeOffsetCheckpoint(target: Map<string, DeltaSourceOffset>, encoded: string): void {
+  // Legacy commits can advance a partition across versions. Each version
+  // still needs one unambiguous position per partition.
+  for (const [key, offset] of decodeOffsetCheckpoint(encoded)) {
+    const previous = target.get(key);
+    if (!previous || offset.nextOffset > previous.nextOffset) target.set(key, offset);
+  }
+}
+
+function checkpointForCommit(
+  snapshot: DeltaTableSnapshot,
+  next?: ReadonlyMap<string, DeltaSourceOffset>,
+): Map<string, DeltaSourceOffset> | undefined {
+  // Schema commits also become Parquet checkpoints. Once this table uses
+  // source transactions, persist its active positions with every such commit.
+  if (!next && !snapshot.hasSourceOffsetFormatMarker) return;
+  const merged = new Map(snapshot.sourceOffsets);
+  if (snapshot.hasSourceOffsetFormatMarker && snapshot.sourceOffsetsFromMetadata) {
+    // Partitions created after a metadata rollback still have old transactions.
+    for (const [key, offset] of snapshot.sourceTxnOffsets) {
+      if (!merged.has(key)) merged.set(key, { ...offset, nextOffset: 0n });
+    }
+  }
+  if (!next) return merged;
   for (const [key, offset] of next) {
     const previous = merged.get(key);
     if (!previous || offset.nextOffset > previous.nextOffset) merged.set(key, offset);
@@ -817,7 +827,6 @@ function applyActions(
           encodedOffsets !== previousOffsets
         ) {
           replaceOffsetCheckpoint(mutable.sourceOffsets, encodedOffsets);
-          mutable.sourceTxnOffsets = new Map(mutable.sourceOffsets);
           mutable.sourceOffsetsFromMetadata = true;
           mutable.sourceOffsetsFromCommitInfo = false;
         }
@@ -930,7 +939,13 @@ function applyActions(
     ) {
       throw new TableflowError('KAFKA_RECORD_INVALID', 'Delta transaction action has invalid fields');
     }
-    if (txn) mutable.transactions.set(txn['appId'] as string, { ...txn });
+    // JSON decodes small versions as numbers. Keep the same representation
+    // as live writes and checkpoints when verifying a snapshot after restart.
+    if (txn)
+      mutable.transactions.set(txn['appId'] as string, {
+        ...txn,
+        version: BigInt(txn['version'] as number | bigint),
+      });
     if (txn?.['appId'] === sourceOffsetFormatAppId && transactionVersion(txn['version']) !== undefined) {
       mutable.hasSourceOffsetFormatMarker = true;
       mutable.sourceOffsets = new Map(mutable.sourceTxnOffsets);
@@ -1068,6 +1083,7 @@ export class DeltaTableWriter {
   #sourceClusterMarker: DeltaSourceClusterMarker | undefined;
   #sourceOffsetsReset = false;
   #snapshotCache: DeltaTableSnapshot | undefined;
+  #cachedCommits = new Map<bigint, string>();
 
   constructor(options: DeltaTableWriterOptions) {
     if (!options.location.trim()) {
@@ -1338,7 +1354,7 @@ export class DeltaTableWriter {
     if (!snapshot) {
       const metadata = this.#metadataForSchema(schema);
       try {
-        await this.#fileIO.writeIfAbsent(
+        const created = await this.#fileIO.writeIfAbsent(
           tablePath(this.#location, `_delta_log/${commitName(0n)}`),
           stringifyActions([
             { commitInfo: this.#commitInfo('CREATE TABLE') },
@@ -1347,14 +1363,19 @@ export class DeltaTableWriter {
           ]),
           signal,
         );
-        const created = await this.#loadSnapshot(signal);
-        if (!created) throw logError('Delta table was initialized without a readable snapshot');
-        return created;
-      } catch (cause) {
         snapshot = await this.#loadSnapshot(signal);
-        if (!snapshot) {
-          throw logError('Could not initialize the Delta table transaction log', cause);
+        if (!snapshot) throw logError('Delta table was initialized without a readable snapshot');
+        // A competing creator may have committed a different field set.
+        if (created && snapshot.metadata.id === metadata.id && snapshot.version === 0n) return snapshot;
+      } catch (cause) {
+        signal?.throwIfAborted();
+        try {
+          snapshot = await this.#loadSnapshot(signal);
+        } catch {
+          signal?.throwIfAborted();
+          throw unknownCommit('CREATE TABLE', cause);
         }
+        if (!snapshot) throw unknownCommit('CREATE TABLE', cause);
       }
     }
 
@@ -1373,6 +1394,7 @@ export class DeltaTableWriter {
             ),
             schema,
           );
+          if (JSON.stringify(latestSchema) === JSON.stringify(latest.schema)) return;
           const metadata = {
             ...latest.metadata,
             schemaString: JSON.stringify(deltaSchemaFromIceberg(latestSchema)),
@@ -1447,6 +1469,11 @@ export class DeltaTableWriter {
         const rowBuckets = new Uint8Array(rows.length);
         for (let i = 0; i < rows.length; i++) rowBuckets[i] = targets.add(rows[i]!);
         const incomingBuckets = new Set(rowBuckets);
+        const schema = deltaParquetSchema(snapshot.schema);
+        const identity = {
+          ...schema,
+          fields: schema.fields.filter((field) => mergeColumns.includes(field.name)),
+        };
         const actions: Record<string, unknown>[] = [];
         const stagedPaths: string[] = [];
         const buffers = new Map<number, Record<string, unknown>[]>();
@@ -1475,11 +1502,32 @@ export class DeltaTableWriter {
           for (const file of snapshot.activeFiles) {
             const bucket = fileMergeBucket(file);
             if (targets.canSkip(bucket, file.stats)) continue;
+            const ranges = await this.#openMergeFile(file, signal);
+            // A missing tombstone in a wide file can be decided from the two
+            // identity columns. Only a match or an oversized file needs payloads.
+            if (
+              this.#fileIO.readRange &&
+              file.size >= 256 * 1024 &&
+              bucket !== undefined &&
+              !incomingBuckets.has(bucket) &&
+              identity.fields.length === 2 &&
+              schema.fields.length > 2
+            ) {
+              let scanned = 0;
+              let keep = true;
+              for await (const row of this.#readCurrentRows(ranges, file, identity, signal)) {
+                if (++scanned > MERGE_FILE_ROWS || targets.retainedBucket(row, bucket) !== bucket) {
+                  keep = false;
+                  break;
+                }
+              }
+              if (keep) continue;
+            }
             // Statistics only identify candidates. Hold at most one tagged file's
             // prefix until a match or an oversized file requires a streaming rewrite.
             let pendingBucket = bucket;
             const prefix: Record<string, unknown>[] = [];
-            for await (const row of this.#readCurrentRows(snapshot, file, signal)) {
+            for await (const row of this.#readCurrentRows(ranges, file, schema, signal)) {
               const retained = targets.retainedBucket(row, bucket);
               if (pendingBucket !== undefined) {
                 if (retained === pendingBucket && prefix.length < MERGE_FILE_ROWS) {
@@ -1539,27 +1587,44 @@ export class DeltaTableWriter {
 
   async #commitWithRetry(
     checkpoint: ReadonlyMap<string, DeltaSourceOffset> | undefined,
-    build: (snapshot: DeltaTableSnapshot, version: bigint) => Promise<BuiltActions>,
+    build: (snapshot: DeltaTableSnapshot, version: bigint) => Promise<BuiltActions | undefined>,
     operation: string,
     signal?: AbortSignal,
     loadedSnapshot?: DeltaTableSnapshot,
   ): Promise<DeltaTableSnapshot> {
     let nextSnapshot = loadedSnapshot;
     let startingSnapshot = loadedSnapshot;
+    let reusableAppend: BuiltActions | undefined;
     for (let attempt = 0; attempt < MAX_COMMIT_ATTEMPTS; attempt += 1) {
       signal?.throwIfAborted();
       const snapshot = nextSnapshot ?? (await this.#loadSnapshot(signal));
       if (!snapshot) throw logError('Delta table disappeared before a commit');
       startingSnapshot ??= snapshot;
-      if (checkpoint && checkpointCovers(snapshot.sourceOffsets, checkpoint)) return snapshot;
+      if (checkpoint && checkpointCovers(snapshot.sourceOffsets, checkpoint)) {
+        if (snapshot !== loadedSnapshot) return snapshot;
+        // A later RESTORE can rewind offsets without changing a single byte
+        // of the supplied snapshot. Only acknowledge coverage at the live head.
+        const current = await this.#loadSnapshot(signal);
+        if (!current || current.metadata.id !== snapshot.metadata.id)
+          throw logError(
+            'The Delta table changed before acknowledging a replay; reload the active checkpoint',
+          );
+        if (!checkpointCovers(current.sourceOffsets, checkpoint))
+          throw logError(
+            'Delta source checkpoint moved backwards; reload the restored checkpoint',
+            undefined,
+            true,
+          );
+        return current;
+      }
       validateDeltaCapabilities(snapshot);
       const version = snapshot.version + 1n;
-      const built = await build(snapshot, version);
-      const committedCheckpoint = checkpoint
-        ? mergeSourceOffsets(snapshot.sourceOffsets, checkpoint)
-        : undefined;
+      const built: BuiltActions | undefined = reusableAppend ?? (await build(snapshot, version));
+      reusableAppend = undefined;
+      if (!built) return snapshot;
+      const committedCheckpoint = checkpointForCommit(snapshot, checkpoint);
       const sourceActions = committedCheckpoint
-        ? sourceTransactionActions(snapshot.sourceTxnOffsets, committedCheckpoint)
+        ? sourceTransactionActions(snapshot, committedCheckpoint)
         : [];
       const sourceOffsetFormatAction =
         committedCheckpoint && !snapshot.hasSourceOffsetFormatMarker
@@ -1580,99 +1645,118 @@ export class DeltaTableWriter {
         ...sourceOffsetFormatAction,
         ...sourceActions,
       ];
+      const encoded = stringifyActions(actions);
+      // A restore during Parquet staging can leave the proposed version free
+      // in a different table. Verify the inputs again before the atomic create.
+      try {
+        await this.#verifyPredecessor(snapshot, signal);
+      } catch (cause) {
+        await this.#cleanOrphanFiles(built.stagedPaths, snapshot.activeFiles);
+        throw cause;
+      }
+      let failure: unknown;
+      let uncertain = false;
       try {
         const created = await this.#fileIO.writeIfAbsent(
           tablePath(this.#location, `_delta_log/${commitName(version)}`),
-          stringifyActions(actions),
+          encoded,
           signal,
         );
-        if (!created) {
-          const latest = await this.#loadSnapshot(signal);
-          if (!latest || latest.version < version) {
-            throw logError(`Delta commit version ${version} already exists but is not yet visible`);
-          }
-          await this.#cleanStagedFilesAfterConflict(built.stagedPaths, version, latest.activeFiles, signal);
-          if (checkpoint && checkpointCovers(latest.sourceOffsets, checkpoint)) return latest;
-          if (sourceCheckpointMovedBackwards(snapshot, latest)) {
-            throw logError(
-              'Delta source checkpoint moved backwards while committing; reload the restored checkpoint',
-              undefined,
-              true,
-            );
-          }
-          if (
-            checkpoint &&
-            startingSnapshot &&
-            hasPartialBatchOverlap(startingSnapshot, latest, checkpoint)
-          ) {
-            throw logError(
-              'A concurrent Delta commit advanced part of this Kafka batch; reload the active checkpoint before retrying it',
-              undefined,
-              true,
-            );
-          }
-          nextSnapshot = latest;
-          continue;
-        }
-        const mutable = mutableFromSnapshot(snapshot);
-        applyActions(mutable, actions, this.#appId);
-        mutable.version = version;
-        if (committedCheckpoint) {
-          for (const [key, offset] of committedCheckpoint) {
-            const previous = mutable.sourceOffsets.get(key);
-            if (!previous || offset.nextOffset > previous.nextOffset) {
-              mutable.sourceOffsets.set(key, offset);
+        if (created) {
+          const mutable = mutableFromSnapshot(snapshot);
+          applyActions(mutable, actions, this.#appId);
+          mutable.version = version;
+          if (committedCheckpoint) {
+            for (const [key, offset] of committedCheckpoint) {
+              const previous = mutable.sourceOffsets.get(key);
+              if (!previous || offset.nextOffset > previous.nextOffset) {
+                mutable.sourceOffsets.set(key, offset);
+              }
             }
+            await this.#ensureSourceMarker(signal);
           }
-          await this.#ensureSourceMarker(signal);
+          const committed = await this.#applySourceMarker(snapshotFromMutable(mutable), signal);
+          this.#rememberSnapshot(committed, encoded);
+          await this.#afterCommit(committed, signal);
+          return committed;
         }
-        const committed = await this.#applySourceMarker(snapshotFromMutable(mutable), signal);
-        this.#snapshotCache = committed;
-        try {
-          await this.#writeCheckpointIfDue(committed, signal);
-        } catch (cause) {
-          const error = new DeltaCheckpointError(version, cause);
-          this.#onCheckpointError?.(error);
-        }
-        return committed;
       } catch (cause) {
         if (cause instanceof DeltaCheckpointError) throw cause;
-        let latest: DeltaTableSnapshot | undefined;
-        try {
-          latest = await this.#loadSnapshot(signal);
-        } catch {
-          throw logError(
-            `Delta ${operation.toLowerCase()} commit failed; its outcome could not be confirmed`,
-            cause,
-          );
-        }
-        if (latest && checkpoint && checkpointCovers(latest.sourceOffsets, checkpoint)) {
-          return latest;
-        }
-        if (latest && latest.version >= version) {
-          if (sourceCheckpointMovedBackwards(snapshot, latest)) {
-            throw logError(
-              'Delta source checkpoint moved backwards while committing; reload the restored checkpoint',
-              cause,
-              true,
-            );
-          }
-          if (
-            checkpoint &&
-            startingSnapshot &&
-            hasPartialBatchOverlap(startingSnapshot, latest, checkpoint)
-          ) {
-            throw logError(
-              'A concurrent Delta commit advanced part of this Kafka batch; reload the active checkpoint before retrying it',
-              cause,
-              true,
-            );
-          }
-          nextSnapshot = latest;
-          continue;
-        }
-        throw logError(`Delta ${operation.toLowerCase()} commit failed`, cause);
+        signal?.throwIfAborted();
+        uncertain = true;
+        failure = cause;
       }
+
+      // The same reconciliation applies to a competing commit and a lost
+      // acknowledgment. A failed verification leaves the write outcome unknown.
+      let latest: DeltaTableSnapshot | undefined;
+      try {
+        latest = await this.#loadSnapshot(signal);
+      } catch (cause) {
+        signal?.throwIfAborted();
+        throw unknownCommit(operation, failure ?? cause);
+      }
+      if (!latest || latest.version < version) {
+        if (uncertain) throw unknownCommit(operation, failure);
+        throw logError(`Delta commit version ${version} already exists but is not yet visible`);
+      }
+      const observedCommit =
+        latest.version === version && this.#snapshotCache === latest
+          ? this.#cachedCommits.get(version)
+          : undefined;
+      if (observedCommit && observedCommit === hash('sha256', encoded)) {
+        await this.#afterCommit(latest, signal);
+        return latest;
+      }
+
+      const covered = checkpoint && checkpointCovers(latest.sourceOffsets, checkpoint);
+      const rewound = sourceCheckpointMovedBackwards(snapshot, latest);
+      const overlap = checkpoint && hasPartialBatchOverlap(startingSnapshot, latest, checkpoint);
+      const schemaChanged = checkpoint && JSON.stringify(snapshot.schema) !== JSON.stringify(latest.schema);
+      // An append file contains only this batch. It remains valid across a
+      // verified, disjoint commit to the same schema. MERGE reads the target
+      // files, so every retry must plan those replacements from scratch.
+      if (
+        operation === 'APPEND' &&
+        snapshot.hasSourceOffsetFormatMarker &&
+        observedCommit &&
+        attempt + 1 < MAX_COMMIT_ATTEMPTS &&
+        !covered &&
+        !rewound &&
+        !overlap &&
+        !schemaChanged &&
+        built.stagedPaths.length === 1 &&
+        !latest.activeFiles.some(
+          (file) => actionPathToLocation(this.#location, file.path) === built.stagedPaths[0],
+        )
+      ) {
+        reusableAppend = built;
+      } else {
+        await this.#cleanStagedFilesAfterConflict(built.stagedPaths, version, latest.activeFiles, signal);
+      }
+      if (covered) return latest;
+      if (rewound) {
+        throw logError(
+          'Delta source checkpoint moved backwards while committing; reload the restored checkpoint',
+          failure,
+          true,
+        );
+      }
+      if (overlap) {
+        throw logError(
+          'A concurrent Delta commit advanced part of this Kafka batch; reload the active checkpoint before retrying it',
+          failure,
+          true,
+        );
+      }
+      if (schemaChanged) {
+        throw logError(
+          'Delta schema changed during the commit; revalidate the Kafka batch before retrying',
+          failure,
+          true,
+        );
+      }
+      nextSnapshot = latest;
     }
     throw logError(
       'Delta transaction log changed repeatedly while committing; the Kafka batch is ready for retry',
@@ -1681,12 +1765,82 @@ export class DeltaTableWriter {
     );
   }
 
-  async #loadSnapshot(signal?: AbortSignal, targetVersion?: bigint): Promise<DeltaTableSnapshot | undefined> {
+  async #afterCommit(snapshot: DeltaTableSnapshot, signal?: AbortSignal): Promise<void> {
+    try {
+      await this.#writeCheckpointIfDue(snapshot, signal);
+    } catch (cause) {
+      this.#onCheckpointError?.(new DeltaCheckpointError(snapshot.version, cause));
+    }
+  }
+
+  #rememberSnapshot(snapshot: DeltaTableSnapshot, bytes?: Uint8Array, history = this.#cachedCommits): void {
+    // An external maintenance commit can be byte-identical in two histories.
+    // Keep the creation and last Tableflow commit as well as the current tip.
+    const commits = new Map<bigint, string>();
+    for (const version of [0n, snapshot.materializerTxnVersion, snapshot.version]) {
+      if (version === undefined) continue;
+      const digest = history.get(version);
+      if (digest) commits.set(version, digest);
+    }
+    if (bytes) commits.set(snapshot.version, hash('sha256', bytes));
+    this.#cachedCommits = commits;
+    this.#snapshotCache = snapshot;
+  }
+
+  async #verifyPredecessor(snapshot: DeltaTableSnapshot, signal?: AbortSignal): Promise<void> {
+    const current = (await this.#verifiedCache(signal)) ?? (await this.#loadSnapshot(signal));
+    if (!isDeepStrictEqual(snapshot, current)) {
+      throw logError('The Delta snapshot changed before publication; reload the active checkpoint');
+    }
+  }
+
+  async #readCommit(version: bigint, signal?: AbortSignal): Promise<Uint8Array | undefined> {
+    try {
+      return await this.#fileIO.read(tablePath(this.#location, `_delta_log/${commitName(version)}`), signal);
+    } catch (cause) {
+      if (!isMissingFileError(cause)) throw cause;
+      signal?.throwIfAborted();
+      return undefined;
+    }
+  }
+
+  async #verifiedCache(signal?: AbortSignal): Promise<DeltaTableSnapshot | undefined> {
+    const cached = this.#snapshotCache;
+    if (!cached || !this.#cachedCommits.has(cached.version)) return;
+    const verified = await Promise.all(
+      [...this.#cachedCommits].map(async ([version, digest]) => {
+        const bytes = await this.#readCommit(version, signal);
+        // Retention can retire a commit. Rediscover from the surviving history.
+        if (!bytes) return false;
+        if (hash('sha256', bytes) !== digest) {
+          throw logError(
+            `Delta commit ${version} changed at the cached location; verify the table before restarting`,
+          );
+        }
+        return true;
+      }),
+    );
+    return verified.every(Boolean) ? cached : undefined;
+  }
+
+  async #loadSnapshot(
+    signal?: AbortSignal,
+    targetVersion?: bigint,
+    restores: RestoreHistory = new Map(),
+  ): Promise<DeltaTableSnapshot | undefined> {
     const sourceMarker = await this.#loadSourceMarker(signal);
     await this.#loadSourceClusterMarker(signal);
-    const cache = targetVersion === undefined ? this.#snapshotCache : undefined;
+    const previous = targetVersion === undefined ? this.#snapshotCache : undefined;
+    // Probe the next version while checking the cached log. Only use its
+    // bytes after all retained entries have matched.
+    const [cache, next] = await Promise.all([
+      previous && this.#verifiedCache(signal),
+      previous?.hasSourceOffsetFormatMarker && this.#cachedCommits.has(previous.version)
+        ? this.#readCommit(previous.version + 1n, signal)
+        : undefined,
+    ]);
     if (cache?.hasSourceOffsetFormatMarker) {
-      const incremental = await this.#loadCachedSnapshot(cache, signal);
+      const incremental = await this.#loadCachedSnapshot(cache, next, restores, signal);
       if (incremental) return incremental;
     }
     const directory = tablePath(this.#location, '_delta_log');
@@ -1773,6 +1927,8 @@ export class DeltaTableWriter {
       }
     } catch (cause) {
       if (isMissingFileError(cause)) {
+        if (previous)
+          throw logError('The cached Delta transaction log disappeared; verify the table before restarting');
         this.#sourceOffsetsReset = sourceMarker !== undefined || this.#sourceClusterMarker !== undefined;
         return undefined;
       }
@@ -1813,10 +1969,10 @@ export class DeltaTableWriter {
         version !== undefined && (highest === undefined || version > highest) ? version : highest,
       undefined,
     );
-    if (cache && (highestVisibleVersion === undefined || highestVisibleVersion < cache.version)) {
+    if (previous && (highestVisibleVersion === undefined || highestVisibleVersion < previous.version)) {
       throw new TableflowError(
         'SCHEMA_UNSUPPORTED',
-        `Delta transaction log history ends at version ${highestVisibleVersion ?? 'before version 0'}, behind the cached version ${cache.version}; restore the table checkpoint before continuing`,
+        `Delta transaction log history ends at version ${highestVisibleVersion ?? 'before version 0'}, behind the cached version ${previous.version}; restore the table checkpoint before continuing`,
       );
     }
     const completeCheckpoints = checkpointCandidates;
@@ -1845,11 +2001,14 @@ export class DeltaTableWriter {
       }
     }
     let mutable: MutableDeltaSnapshot;
+    let lastCommit: Uint8Array | undefined;
+    const history = new Map(cache ? this.#cachedCommits : undefined);
+    let lastWrite: Uint8Array | undefined;
     if (cache && (!latestCheckpoint || latestCheckpoint.version <= cache.version)) {
       mutable = mutableFromSnapshot(cache);
     } else if (latestCheckpoint) {
       mutable = mutableFromSnapshot(checkpointSnapshot!);
-      await this.#checkRestoresBeforeCheckpoint(mutable, signal);
+      lastCommit = await this.#checkRestoresBeforeCheckpoint(mutable, restores, signal);
     } else {
       if (listed.length === 0) {
         if (invalidCheckpointHint !== undefined && checkpoints.size === 0) {
@@ -1905,10 +2064,11 @@ export class DeltaTableWriter {
           'Delta transaction log has a missing commit JSON file',
         );
       }
-      const actions = parseCommit(
-        decodeUtf8(await this.#fileIO.read(item.path, signal), 'Delta transaction log'),
-      );
-      await this.#applyLogActions(mutable, actions, item.version, signal);
+      lastCommit = await this.#fileIO.read(item.path, signal);
+      const actions = parseCommit(decodeUtf8(lastCommit, 'Delta transaction log'));
+      await this.#applyLogActions(mutable, actions, item.version, restores, signal);
+      if (item.version === 0n) history.set(0n, hash('sha256', lastCommit));
+      if (mutable.materializerTxnVersion === item.version) lastWrite = lastCommit;
       mutable.version = item.version;
       expectedVersion += 1n;
     }
@@ -1991,52 +2151,69 @@ export class DeltaTableWriter {
       }
       return snapshotFromMutable(mutable);
     }
+    if (previous && previous.metadata.id !== mutable.metadata?.id) {
+      throw logError(
+        'The Delta table at the cached location was replaced; verify the table before restarting',
+      );
+    }
+    // A restart can land exactly on a checkpoint. Pin its matching JSON
+    // while retained so idle polls can read only the log tail.
+    const tip = listed.at(-1);
+    if (!lastCommit && cache?.version !== mutable.version && tip?.version === mutable.version) {
+      try {
+        lastCommit = await this.#fileIO.read(tip.path, signal);
+      } catch {
+        signal?.throwIfAborted();
+        // The checkpoint remains usable if its optional JSON is unavailable.
+      }
+    }
+    // Checkpoint replay may have skipped both earlier commits.
+    for (const version of [0n, mutable.materializerTxnVersion]) {
+      if (version === undefined || version >= mutable.version || history.has(version)) continue;
+      const path = listed.find((item) => item.version === version)?.path;
+      if (!path) continue;
+      try {
+        const bytes =
+          lastWrite && version === mutable.materializerTxnVersion
+            ? lastWrite
+            : await this.#fileIO.read(path, signal);
+        history.set(version, hash('sha256', bytes));
+      } catch (cause) {
+        if (!isMissingFileError(cause)) throw cause;
+      }
+    }
     const snapshot = await this.#applySourceMarker(snapshotFromMutable(mutable), signal);
-    this.#snapshotCache = snapshot;
+    this.#rememberSnapshot(snapshot, lastCommit, history);
     return snapshot;
   }
 
   async #loadCachedSnapshot(
     cache: DeltaTableSnapshot,
+    first: Uint8Array | undefined,
+    restores: RestoreHistory,
     signal?: AbortSignal,
   ): Promise<DeltaTableSnapshot | undefined> {
     let mutable: MutableDeltaSnapshot | undefined;
     let version = cache.version;
-    const logPath = (version: bigint) => tablePath(this.#location, `_delta_log/${commitName(version)}`);
-    for (;;) {
+    let lastCommit: Uint8Array | undefined;
+    let lastWrite: Uint8Array | undefined;
+    for (let bytes = first; bytes; bytes = await this.#readCommit(version + 1n, signal)) {
       const nextVersion = version + 1n;
-      let bytes: Uint8Array;
-      try {
-        bytes = await this.#fileIO.read(logPath(nextVersion), signal);
-      } catch (cause) {
-        if (!isMissingFileError(cause)) throw cause;
-        break;
-      }
       mutable ??= mutableFromSnapshot(cache);
+      lastCommit = bytes;
       await this.#applyLogActions(
         mutable,
         parseCommit(decodeUtf8(bytes, 'Delta transaction log')),
         nextVersion,
+        restores,
         signal,
       );
       mutable.version = nextVersion;
+      if (mutable.materializerTxnVersion === nextVersion) lastWrite = bytes;
       version = nextVersion;
     }
 
     // A cleaned log can have a newer checkpoint beyond a missing commit.
-    // Fall back to discovery when the cached version is no longer visible.
-    if (!mutable) {
-      try {
-        if (this.#fileIO.getFileVersion) {
-          if (!(await this.#fileIO.getFileVersion(logPath(cache.version), signal))) return undefined;
-        } else {
-          await this.#fileIO.read(logPath(cache.version), signal);
-        }
-      } catch (cause) {
-        if (isMissingFileError(cause)) return undefined;
-        throw cause;
-      }
-    }
     try {
       const hint = parseLosslessJson(
         decodeUtf8(
@@ -2061,8 +2238,20 @@ export class DeltaTableWriter {
         `Delta checkpoint at version ${mutable.version} has no Kafka offsets for a nonempty table`,
       );
     }
+    if (cache.metadata.id !== mutable.metadata?.id) {
+      throw logError(
+        'The Delta table at the cached location was replaced; verify the table before restarting',
+      );
+    }
     const snapshot = await this.#applySourceMarker(snapshotFromMutable(mutable), signal);
-    this.#snapshotCache = snapshot;
+    const history = new Map(this.#cachedCommits);
+    if (
+      lastWrite &&
+      mutable.materializerTxnVersion !== undefined &&
+      mutable.materializerTxnVersion !== version
+    )
+      history.set(mutable.materializerTxnVersion, hash('sha256', lastWrite));
+    this.#rememberSnapshot(snapshot, lastCommit, history);
     return snapshot;
   }
 
@@ -2070,16 +2259,18 @@ export class DeltaTableWriter {
     mutable: MutableDeltaSnapshot,
     actions: readonly Record<string, unknown>[],
     version: bigint,
+    restores: RestoreHistory,
     signal?: AbortSignal,
   ): Promise<void> {
     applyActions(mutable, actions, this.#appId);
-    await this.#restoreOffsetsIfNeeded(mutable, actions, version, signal);
+    await this.#restoreOffsetsIfNeeded(mutable, actions, version, restores, signal);
   }
 
   async #restoreOffsetsIfNeeded(
     mutable: MutableDeltaSnapshot,
     actions: readonly Record<string, unknown>[],
     version: bigint,
+    restores: RestoreHistory,
     signal?: AbortSignal,
   ): Promise<void> {
     const info = actions
@@ -2092,28 +2283,40 @@ export class DeltaTableWriter {
         `Delta RESTORE at version ${version} has no usable target version; recover its Kafka checkpoint before continuing`,
       );
     }
-    const restored = await this.#loadSnapshot(signal, target);
-    if (
-      !restored ||
-      (!restored.hasMaterializerTransaction &&
-        !restored.hasSourceOffsetFormatMarker &&
-        restored.sourceOffsets.size === 0) ||
-      (restored.sourceOffsets.size === 0 && !restored.sourceOffsetsReset && restored.activeFiles.length > 0)
-    ) {
-      throw logError(
-        `Delta RESTORE target version ${target} has no complete Kafka checkpoint; recover it before continuing`,
-      );
+    let positions = restores.get(target);
+    if (!positions) {
+      const restored = await this.#loadSnapshot(signal, target, restores);
+      if (
+        !restored ||
+        (restored.sourceOffsets.size === 0 &&
+          (restored.activeFiles.length > 0 ||
+            (!restored.sourceOffsetsFromMetadata &&
+              !restored.hasMaterializerTransaction &&
+              !restored.hasSourceOffsetFormatMarker)))
+      ) {
+        throw logError(
+          `Delta RESTORE target version ${target} has no complete Kafka checkpoint; recover it before continuing`,
+        );
+      }
+      positions = restored.sourceOffsets;
+      restores.set(target, positions);
     }
     const previous = mutable.sourceOffsets;
-    mutable.sourceOffsets = new Map(restored.sourceOffsets);
-    for (const [key, offset] of previous) {
-      if (!mutable.sourceOffsets.has(key)) mutable.sourceOffsets.set(key, { ...offset, nextOffset: 0n });
+    mutable.sourceOffsets = new Map(positions);
+    for (const known of [previous, mutable.sourceTxnOffsets]) {
+      for (const [key, offset] of known) {
+        if (!mutable.sourceOffsets.has(key)) mutable.sourceOffsets.set(key, { ...offset, nextOffset: 0n });
+      }
     }
     mutable.sourceOffsetsFromMetadata = true;
     mutable.sourceOffsetsFromCommitInfo = false;
   }
 
-  async #checkRestoresBeforeCheckpoint(mutable: MutableDeltaSnapshot, signal?: AbortSignal): Promise<void> {
+  async #checkRestoresBeforeCheckpoint(
+    mutable: MutableDeltaSnapshot,
+    restores: RestoreHistory,
+    signal?: AbortSignal,
+  ): Promise<Uint8Array | undefined> {
     const lastWrite = mutable.materializerTxnVersion;
     if (lastWrite === undefined || lastWrite >= mutable.version) return;
     // Checkpoint files omit commitInfo, so inspect commits since the last Tableflow write.
@@ -2131,13 +2334,28 @@ export class DeltaTableWriter {
           cause,
         );
       }
-      await this.#restoreOffsetsIfNeeded(
-        mutable,
-        parseCommit(decodeUtf8(bytes, 'Delta transaction log')),
-        version,
-        signal,
-      );
+      const actions = parseCommit(decodeUtf8(bytes, 'Delta transaction log'));
+      // Earlier Tableflow schema commits recorded the active positions in
+      // metadata while retaining older transaction rows in the checkpoint.
+      const schemaUpdate = actions.some((action) => {
+        const info = object(action['commitInfo']);
+        return info?.['engineInfo'] === 'tableflow' && info['operation'] === 'UPDATE SCHEMA';
+      });
+      if (schemaUpdate && mutable.hasSourceOffsetFormatMarker) {
+        const metadata = actions.find((action) => action['metaData'] !== undefined)?.['metaData'];
+        if (metadata !== undefined) {
+          const offsets = validateMetadata(metadata).configuration[SOURCE_OFFSET_METADATA_PROPERTY];
+          if (offsets !== undefined) {
+            replaceOffsetCheckpoint(mutable.sourceOffsets, offsets);
+            mutable.sourceOffsetsFromMetadata = true;
+            mutable.sourceOffsetsFromCommitInfo = false;
+          }
+        }
+      }
+      await this.#restoreOffsetsIfNeeded(mutable, actions, version, restores, signal);
+      if (version === mutable.version) return bytes;
     }
+    return undefined;
   }
 
   async #loadCheckpoint(
@@ -2163,10 +2381,18 @@ export class DeltaTableWriter {
     try {
       for (const path of paths) {
         const bytes = await this.#fileIO.read(path, signal);
-        const rows = await decodeParquet(bytes, DELTA_CHECKPOINT_SCHEMA, {
+        const ranges = await deltaParquetByName(
+          {
+            size: bytes.byteLength,
+            read: async (offset, count) => bytes.subarray(offset, offset + count),
+          },
+          signal,
+        );
+        const rows = decodeParquetFile(ranges, DELTA_CHECKPOINT_SCHEMA, {
           nameMapping: parquetNameMapping(DELTA_CHECKPOINT_SCHEMA),
+          ...(signal && { parquetReadSignal: signal }),
         });
-        for (const row of rows) applyActions(mutable, checkpointActions(row), this.#appId);
+        for await (const row of rows) applyActions(mutable, checkpointActions(row), this.#appId);
       }
       mutable.version = version;
       return snapshotFromMutable(mutable);
@@ -2273,11 +2499,7 @@ export class DeltaTableWriter {
     };
   }
 
-  async *#readCurrentRows(
-    snapshot: DeltaTableSnapshot,
-    file: DeltaAddFile,
-    signal?: AbortSignal,
-  ): AsyncGenerator<Record<string, unknown>> {
+  async #openMergeFile(file: DeltaAddFile, signal?: AbortSignal): Promise<RangeFile> {
     const location = actionPathToLocation(this.#location, file.path);
     try {
       const readRange = this.#fileIO.readRange;
@@ -2298,7 +2520,19 @@ export class DeltaTableWriter {
               )
             : Promise.resolve(bytes!.subarray(offset, offset + length)),
       };
-      const schema = deltaParquetSchema(snapshot.schema);
+      return await deltaParquetByName(ranges, signal);
+    } catch (cause) {
+      throw logError(`Could not read active Delta data file '${file.path}' for UPSERT`, cause);
+    }
+  }
+
+  async *#readCurrentRows(
+    ranges: RangeFile,
+    file: DeltaAddFile,
+    schema: NativeSchema,
+    signal?: AbortSignal,
+  ): AsyncGenerator<Record<string, unknown>> {
+    try {
       for await (const row of decodeParquetFile(ranges, schema, {
         nameMapping: parquetNameMapping(schema),
         ...(signal && { parquetReadSignal: signal }),
