@@ -376,6 +376,27 @@ function snapshotOffsetSummary(offsets: ReadonlyMap<string, SourceOffset>): Reco
   return { [SOURCE_OFFSET_SUMMARY]: JSON.stringify(values) };
 }
 
+type IcebergSnapshot = NonNullable<RestTable['metadata']['snapshots']>[number];
+
+function icebergOffsetSummary(
+  snapshot: IcebergSnapshot | undefined,
+  snapshots: readonly IcebergSnapshot[],
+): string | undefined {
+  // Iceberg replace snapshots preserve rows. Only their own ancestors can supply the offsets.
+  let byId: Map<IcebergSnapshot['snapshot-id'], IcebergSnapshot> | undefined;
+  while (
+    snapshot?.summary?.['operation'] === 'replace' &&
+    snapshot.summary[SOURCE_OFFSET_SUMMARY] === undefined
+  ) {
+    const parentId = snapshot['parent-snapshot-id'];
+    if (parentId === undefined) break;
+    byId ??= new Map(snapshots.map((entry) => [entry['snapshot-id'], entry]));
+    byId.delete(snapshot['snapshot-id']); // Bound the walk even if parent links form a cycle.
+    snapshot = byId.get(parentId);
+  }
+  return snapshot?.summary?.[SOURCE_OFFSET_SUMMARY];
+}
+
 function offsetCommits(
   records: readonly KafkaConsumerRecord[],
   checkpoints: ReadonlyMap<string, SourceOffset>,
@@ -1196,7 +1217,7 @@ export class TableflowMaterializer {
       );
     }
     this.#assertSourceClusterId(this.#table.properties()[SOURCE_CLUSTER_ID_PROPERTY]);
-    const encoded = currentSnapshot?.summary?.[SOURCE_OFFSET_SUMMARY];
+    const encoded = icebergOffsetSummary(currentSnapshot, snapshots);
     if (encoded === undefined) {
       const hasRetainedCheckpoint = snapshots.some(
         (snapshot) => snapshot.summary?.[SOURCE_OFFSET_SUMMARY] !== undefined,
@@ -1211,7 +1232,8 @@ export class TableflowMaterializer {
       }
       const activeTableIsEmpty = await activeSnapshotIsEmpty();
       if (hasRetainedCheckpoint || legacyCheckpoint !== undefined || markedTopic !== undefined) {
-        if (activeTableIsEmpty) {
+        // An empty compaction can still represent processed Kafka deletes.
+        if (activeTableIsEmpty && currentSnapshot?.summary?.['operation'] !== 'replace') {
           this.#hasSourceCheckpoint = true;
           this.#sourceOffsetsReset = true;
           return;

@@ -204,11 +204,18 @@ Removed file entries are retained for `delta.deletedFileRetentionDuration`
 (seven days by default) and expire from new checkpoints after that period.
 Manage physical file and log cleanup with Delta maintenance tools, retaining
 the history needed by readers and restore operations. Data commits leave
-table metadata in place. Iceberg resumes from the active snapshot's
-source offset summary. Its table properties also record the source topic so an
-empty restored snapshot can resume from the beginning of available history.
-Iceberg maintenance workflows should retain the source offset summary on the
-active snapshot. Delta stores the source topic in `_tableflow_source.json` and
+table metadata in place.
+
+Iceberg uses the Kafka offsets on the active snapshot. After compaction,
+Tableflow follows parent links through consecutive `replace` snapshots to
+find the nearest checkpoint. Iceberg uses `replace` for operations that
+preserve the table's rows. The next write checks the current snapshot ID
+and saves the updated offsets. When expiring snapshots, keep the checkpoint
+and the snapshots linking it to the active snapshot until the next Tableflow
+commit. An empty restored table can resume from the beginning of available
+history using the topic recorded in its table properties.
+
+Delta stores the source topic in `_tableflow_source.json` and
 the source topic and cluster ID in `_tableflow_source_cluster.json` at the table
 root; retain both markers when moving or copying a Delta location. The cluster
 marker preserves the source binding when a Delta restore returns to metadata

@@ -3370,6 +3370,35 @@ test('loads Iceberg checkpoints and evolves an existing table', async (t) => {
   assert.equal(table.rows[0].id, 1n);
 });
 
+test('resumes through Iceberg compactions and commits against the active snapshot', async (t) => {
+  const offsets = (nextOffset) => JSON.stringify([{ topic: 'orders', partition: 0, nextOffset }]);
+  const table = icebergTable(defineSchema([{ name: 'id', type: 'long', required: true }]), {
+    currentSnapshotId: 4,
+    snapshots: [
+      { 'snapshot-id': 1, summary: { 'tableflow.kafka.offsets': offsets('2') } },
+      { 'snapshot-id': 4, 'parent-snapshot-id': 3, summary: { operation: 'replace', 'total-records': '2' } },
+      { 'snapshot-id': 3, 'parent-snapshot-id': 1, summary: { operation: 'replace' } },
+      // This later checkpoint belongs to a different branch.
+      { 'snapshot-id': 5, 'parent-snapshot-id': 1, summary: { 'tableflow.kafka.offsets': offsets('9') } },
+    ],
+  });
+  mockCatalogConnect(t, RestCatalog, async () => ({
+    namespaceExists: async () => true,
+    tableExists: async () => true,
+    loadTable: async () => table,
+  }));
+  const controller = new AbortController();
+  const kafka = installKafka(t, { controller, batches: [[record({ offset: 1n }), record({ offset: 2n })]] });
+  installRegistry(t);
+  await new TableflowMaterializer(icebergConfig()).run({ signal: controller.signal });
+
+  assert.equal(kafka.seeks[0].offset, 2n);
+  assert.equal(table.rows.length, 1);
+  assert.equal(table.appends[0].options.expectedSnapshotId, 4);
+  assert.equal(table.appends[0].options.snapshotSummary['tableflow.kafka.offsets'], offsets('3'));
+  assert.equal(kafka.commits[0][0].offset, 3n);
+});
+
 test('reloads and merges Iceberg offsets from a concurrent writer before committing', async (t) => {
   const savedOffsets = (entries) =>
     JSON.stringify(
@@ -3923,6 +3952,15 @@ test('validates Iceberg snapshot selection and offset recovery decisions', async
     }
   };
 
+  const checkpoint = (id, nextOffset) => ({
+    'snapshot-id': id,
+    summary: { 'tableflow.kafka.offsets': JSON.stringify([{ topic: 'orders', partition: 0, nextOffset }]) },
+  });
+  const rewrite = (id, parent, rows = '4') => ({
+    'snapshot-id': id,
+    'parent-snapshot-id': parent,
+    summary: { operation: 'replace', 'total-records': rows },
+  });
   const cases = [
     {
       name: 'rejects snapshots without an active snapshot identifier',
@@ -3978,6 +4016,47 @@ test('validates Iceberg snapshot selection and offset recovery decisions', async
         currentSnapshotId: 2,
       }),
       message: /active Iceberg snapshot has no Kafka offset summary/u,
+    },
+    ...['append', 'delete', 'overwrite', undefined].map((operation) => ({
+      name: `stops at an uncheckpointed ${operation ?? 'unknown'} operation before compaction`,
+      table: icebergTable(schema, {
+        snapshots: [
+          checkpoint(1, '6'),
+          { 'snapshot-id': 2, 'parent-snapshot-id': 1, summary: { operation } },
+          rewrite(3, 2),
+        ],
+        currentSnapshotId: 3,
+      }),
+      message: /active Iceberg snapshot has no Kafka offset summary/u,
+    })),
+    {
+      name: 'rejects a missing compaction parent even when the active table is empty',
+      table: icebergTable(schema, {
+        snapshots: [checkpoint(1, '6'), rewrite(3, 2, '0')],
+        currentSnapshotId: 3,
+      }),
+      message: /active Iceberg snapshot has no Kafka offset summary/u,
+    },
+    {
+      name: 'rejects a cycle in the compaction history',
+      table: icebergTable(schema, {
+        snapshots: [checkpoint(1, '6'), rewrite(2, 3), rewrite(3, 2)],
+        currentSnapshotId: 3,
+      }),
+      message: /active Iceberg snapshot has no Kafka offset summary/u,
+    },
+    {
+      name: 'validates the nearest checkpoint instead of skipping invalid offsets',
+      table: icebergTable(schema, {
+        snapshots: [
+          checkpoint(1, '6'),
+          { ...rewrite(2, 1), summary: { operation: 'replace', 'tableflow.kafka.offsets': '{' } },
+          rewrite(3, 2),
+        ],
+        currentSnapshotId: 3,
+      }),
+      message: /invalid JSON/u,
+      code: 'KAFKA_RECORD_INVALID',
     },
     {
       name: 'rejects an empty checkpoint for a nonempty snapshot',
@@ -4041,6 +4120,26 @@ test('validates Iceberg snapshot selection and offset recovery decisions', async
       assert.equal(result.error, undefined, item.name);
       assert.equal(result.materializer.status.state, 'stopped', item.name);
     }
+  }
+
+  for (const head of [
+    rewrite(2, 1, '0'),
+    {
+      ...rewrite(2, 1),
+      summary: {
+        operation: 'replace',
+        ...checkpoint(2, '8').summary,
+      },
+    },
+  ]) {
+    t.mock.restoreAll();
+    const compacted = icebergTable(schema, {
+      snapshots: [checkpoint(1, '6'), head],
+      currentSnapshotId: 2,
+    });
+    const result = await execute(compacted);
+    assert.equal(result.error, undefined);
+    assert.equal(result.kafka.seeks[0].offset, head.summary['tableflow.kafka.offsets'] ? 8n : 6n);
   }
 
   t.mock.restoreAll();
