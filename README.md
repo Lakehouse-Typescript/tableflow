@@ -4,7 +4,7 @@ Turn a Kafka topic into an Apache Iceberg or Delta Lake table. Tableflow saves a
 
 Define JSON schemas inline or use Confluent Schema Registry for Avro, JSON Schema and Protobuf. The package also includes a client for Confluent Tableflow Cloud.
 
-Node.js 22.15+ · [`tableflow` on npm](https://www.npmjs.com/package/tableflow) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/tableflow/blob/main/FEATURES.md) · [Local and cloud configuration](docs/usage.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [`tableflow` on npm](https://www.npmjs.com/package/tableflow) · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/tableflow/blob/main/FEATURES.md) · [Local and cloud configuration](docs/usage.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 [![CI](https://github.com/Lakehouse-Typescript/tableflow/actions/workflows/ci.yml/badge.svg)](https://github.com/Lakehouse-Typescript/tableflow/actions/workflows/ci.yml)
 
@@ -38,6 +38,12 @@ npm run example:iceberg
 Kafka receives 1,000 orders across three partitions. Tableflow writes them to Iceberg, then resumes from its checkpoint to process 500 more.
 
 TypeScript and PyIceberg each verify **1,500 orders**, their offsets and the total in cents. The script stops the services and removes its temporary files on exit.
+
+## Command line
+
+Use `npx tableflow --help` for options and `npx tableflow --version` to check the installed version.
+
+Use `--config` to point to a separate configuration for each topic. To inspect what a reader will see, follow the [Kafka sink walkthrough](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/kafka-to-lakehouse.md) from a source offset to a committed table snapshot.
 
 ## Guides
 
