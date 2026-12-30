@@ -1,4 +1,4 @@
-import { TableflowError } from './errors.js';
+import { TableflowError } from '../errors.js';
 
 interface SourceSchemaVersion {
   version: number;

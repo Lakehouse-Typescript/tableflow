@@ -5,10 +5,10 @@ import {
   icebergSchemaForAvroRecords,
   icebergSchemaFromFields,
   normalizeAvroRecord,
-} from '../dist/avro-schema.js';
+} from '../dist/schema/avro-schema.js';
 import { TableflowError } from '../dist/errors.js';
 import { validateConfig } from '../dist/config.js';
-import { icebergSchemaForSources } from '../dist/schema-mapping.js';
+import { icebergSchemaForSources } from '../dist/schema/schema-mapping.js';
 
 const metadata = ['topic_meta', 'partition_meta', 'offset_meta', 'time_meta', 'epoch_meta'];
 

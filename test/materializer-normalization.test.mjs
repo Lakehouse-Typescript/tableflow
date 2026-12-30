@@ -4,36 +4,33 @@ import { registerHooks } from 'node:module';
 import test from 'node:test';
 import { RestCatalog } from 'iceberg-typescript';
 import { KafkaClient } from 'kafka-platform/client';
-import { SchemaRegistryClient } from '../dist/schema-registry-client.js';
+import { SchemaRegistryClient } from '../dist/confluent/schema-registry-client.js';
 
 // Exercise the materializer's physical type checks when normalization returns
 // an unexpected value. The decoder and schema mapping still run normally.
-const jsonUrl = new URL('../dist/json-schema.js', import.meta.url).href;
-const avroUrl = new URL('../dist/avro-schema.js', import.meta.url).href;
-const mappingUrl = new URL('../dist/schema-mapping.js', import.meta.url).href;
+const jsonUrl = new URL('../dist/schema/json-schema.js', import.meta.url).href;
+const avroUrl = new URL('../dist/schema/avro-schema.js', import.meta.url).href;
+const schemasUrl = new URL('../dist/schema/source-schemas.js', import.meta.url).href;
+const materializerUrl = new URL('../dist/materializer.js', import.meta.url).href;
+const mappingUrl = new URL('../dist/schema/schema-mapping.js', import.meta.url).href;
 const faultModules = new Map([
   ['tableflow-fault:json', { original: jsonUrl, normalize: 'normalizeJsonRecord' }],
   ['tableflow-fault:avro', { original: avroUrl, normalize: 'normalizeAvroRecord' }],
 ]);
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
-    if (
-      (context.parentURL?.endsWith('/dist/source-schemas.js') ||
-        context.parentURL?.endsWith('/dist/materializer.js')) &&
-      specifier === './schema-mapping.js'
-    ) {
+    const resolved = nextResolve(specifier, context);
+    const fromSchemas = context.parentURL === schemasUrl;
+    if ((fromSchemas || context.parentURL === materializerUrl) && resolved.url === mappingUrl) {
       return { url: 'tableflow-fault:mapping', shortCircuit: true };
     }
-    if (
-      context.parentURL?.endsWith('/dist/source-schemas.js') &&
-      (specifier === './json-schema.js' || specifier === './avro-schema.js')
-    ) {
+    if (fromSchemas && (resolved.url === jsonUrl || resolved.url === avroUrl)) {
       return {
-        url: specifier === './json-schema.js' ? 'tableflow-fault:json' : 'tableflow-fault:avro',
+        url: resolved.url === jsonUrl ? 'tableflow-fault:json' : 'tableflow-fault:avro',
         shortCircuit: true,
       };
     }
-    return nextResolve(specifier, context);
+    return resolved;
   },
   load(url, context, nextLoad) {
     if (url === 'tableflow-fault:mapping') {

@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import type { RestTable } from 'iceberg-typescript';
 import type { RestTransaction } from 'iceberg-typescript/rest';
-import { decimalParts, mutableSchema, type IcebergType, type Schema } from './schema-types.js';
+import { decimalParts, mutableSchema, type IcebergType, type Schema } from './schema/schema-types.js';
 import { RestCatalog } from 'iceberg-typescript';
 import { localFileIO } from 'iceberg-typescript/storage';
 import type {
@@ -18,17 +18,17 @@ import type {
   KafkaConsumerRecord,
 } from 'kafka-platform/client';
 import { KafkaClient } from 'kafka-platform/client';
-import { SchemaRegistryClient } from './schema-registry-client.js';
-import type { DeltaFileIO } from './delta-table.js';
+import { SchemaRegistryClient } from './confluent/schema-registry-client.js';
+import type { DeltaFileIO } from './delta/delta-table.js';
 import { validateConfig } from './config.js';
 import type { TableflowMaterializerConfig } from './config.js';
 import { publishDeadLetters, type RejectedRecord } from './dead-letter.js';
 import { TableflowError } from './errors.js';
-import { parseLosslessJson } from './confluent-json.js';
+import { parseLosslessJson } from './confluent/confluent-json.js';
 import { isKafkaRebalanceError, isRetryableMaterializationError } from './retry-policy.js';
-import { icebergSchemaForSources } from './schema-mapping.js';
-import { DeltaTableWriter } from './delta-table.js';
-import type { DeltaTableSnapshot } from './delta-table.js';
+import { icebergSchemaForSources } from './schema/schema-mapping.js';
+import { DeltaTableWriter } from './delta/delta-table.js';
+import type { DeltaTableSnapshot } from './delta/delta-table.js';
 import { getRecordValue, isStruct, setRecordValue } from './record.js';
 import {
   SchemaBatch,
@@ -36,9 +36,9 @@ import {
   normalizeDeleteKeys,
   normalizeSourceRecord,
   schemaIsRecord,
-} from './source-schemas.js';
-import type { DecodedSchema, DecodedValue } from './source-schemas.js';
-import { metadataNames, sameSchema, schemaAllowsHistoricalProjection } from './table-schema.js';
+} from './schema/source-schemas.js';
+import type { DecodedSchema, DecodedValue } from './schema/source-schemas.js';
+import { metadataNames, sameSchema, schemaAllowsHistoricalProjection } from './schema/table-schema.js';
 
 interface SourceOffset {
   topic: string;

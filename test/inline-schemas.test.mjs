@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { validateConfig } from '../dist/config.js';
 import { inferJsonSchema, TableflowMaterializer } from '../dist/index.js';
-import { SourceSchemas, normalizeSourceRecord } from '../dist/source-schemas.js';
+import { SourceSchemas, normalizeSourceRecord } from '../dist/schema/source-schemas.js';
 
 const base = {
   kafka: { brokers: ['localhost:9092'], topic: 'orders', groupId: 'orders' },
@@ -166,7 +166,7 @@ test('validates Debezium operations and after images before applying row changes
 
 test('loads the PostgreSQL example and rejects malformed registered change events', async () => {
   const { readFile } = await import('node:fs/promises');
-  const { SchemaRegistryClient } = await import('../dist/schema-registry-client.js');
+  const { SchemaRegistryClient } = await import('../dist/confluent/schema-registry-client.js');
   const { registry, change } = await import('./support/debezium-avro.mjs');
   const config = validateConfig(
     JSON.parse(await readFile(new URL('../examples/postgres-iceberg.json', import.meta.url), 'utf8')),

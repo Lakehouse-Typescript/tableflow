@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mutableSchema } from '../dist/schema-types.js';
+import { mutableSchema } from '../dist/schema/schema-types.js';
 
 test('copies immutable schemas for clients that require mutable input', () => {
   const schema = Object.freeze({

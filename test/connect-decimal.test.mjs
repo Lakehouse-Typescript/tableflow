@@ -5,9 +5,9 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { decodeParquet } from 'iceberg-typescript/parquet';
 import { TableflowMaterializer } from '../dist/index.js';
-import { normalizeJsonValue } from '../dist/json-schema.js';
-import { icebergSchemaForSources } from '../dist/schema-mapping.js';
-import { metadataNames } from '../dist/table-schema.js';
+import { normalizeJsonValue } from '../dist/schema/json-schema.js';
+import { icebergSchemaForSources } from '../dist/schema/schema-mapping.js';
+import { metadataNames } from '../dist/schema/table-schema.js';
 import { installPartitionedKafka } from './support/partitioned-kafka.mjs';
 
 const decimal = {

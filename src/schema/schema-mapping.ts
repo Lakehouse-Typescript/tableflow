@@ -1,7 +1,7 @@
 import type { FieldDefinition } from 'iceberg-typescript';
 import type { Schema } from './schema-types.js';
 import { avroFieldsForRecord, icebergSchemaFromFields } from './avro-schema.js';
-import { TableflowError } from './errors.js';
+import { TableflowError } from '../errors.js';
 import { jsonSchemaFieldDefinitions } from './json-schema.js';
 
 export type SupportedSchemaFormat = 'AVRO' | 'JSON' | 'PROTOBUF';

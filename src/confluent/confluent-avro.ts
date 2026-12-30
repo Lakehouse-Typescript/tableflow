@@ -1,7 +1,7 @@
 import { hasConfluentFrame, readConfluentSchemaId } from './confluent-frame.js';
-import { decodeAvroDatum, validateAvroSchema } from './avro-datum.js';
+import { decodeAvroDatum, validateAvroSchema } from '../schema/avro-datum.js';
 import type { SchemaLookupResponse } from './schema-registry-client.js';
-import { TableflowError } from './errors.js';
+import { TableflowError } from '../errors.js';
 
 const schemas = new Map<string, Record<string, unknown>>();
 const MAX_COMPILED_SCHEMAS = 256;

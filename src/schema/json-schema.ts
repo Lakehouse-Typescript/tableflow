@@ -3,9 +3,9 @@ import { createRequire } from 'node:module';
 import { Ajv, type AnySchema, type AnySchemaObject, type ValidateFunction } from 'ajv';
 import { RE2JS } from 're2js';
 import type { FieldDefinition, TypeDefinition } from 'iceberg-typescript';
-import { TableflowError } from './errors.js';
-import { decimalStringFromNumber, exactInteger, LosslessJsonNumber } from './json-number.js';
-import { getRecordValue, isStruct, setRecordValue } from './record.js';
+import { TableflowError } from '../errors.js';
+import { decimalStringFromNumber, exactInteger, LosslessJsonNumber } from '../json-number.js';
+import { getRecordValue, isStruct, setRecordValue } from '../record.js';
 
 const addFormats = createRequire(import.meta.url)('ajv-formats') as typeof import('ajv-formats').default;
 const requireModule = createRequire(import.meta.url);

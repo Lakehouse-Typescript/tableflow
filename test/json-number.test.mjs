@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { LosslessJsonNumber, decimalStringFromNumber, exactInteger } from '../dist/json-number.js';
-import { parseLosslessJson } from '../dist/confluent-json.js';
+import { parseLosslessJson } from '../dist/confluent/confluent-json.js';
 
 test('keeps exact JSON integer values without rounding', () => {
   assert.equal(exactInteger('0'), 0n);

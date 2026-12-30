@@ -6,7 +6,7 @@ import {
   icebergSchemaForAvroRecords,
   icebergSchemaFromFields,
   normalizeAvroRecord,
-} from '../dist/avro-schema.js';
+} from '../dist/schema/avro-schema.js';
 
 const metadata = ['_topic', '_partition', '_offset', '_timestamp', '_key'];
 

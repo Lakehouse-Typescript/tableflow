@@ -1,8 +1,8 @@
 import { decodeConfluentFrame } from './confluent-frame.js';
-import { compileJsonSchemaValidator } from './json-schema.js';
-import type { JsonSchemaValidator } from './json-schema.js';
-import { TableflowError } from './errors.js';
-import { exactInteger, LosslessJsonNumber } from './json-number.js';
+import { compileJsonSchemaValidator } from '../schema/json-schema.js';
+import type { JsonSchemaValidator } from '../schema/json-schema.js';
+import { TableflowError } from '../errors.js';
+import { exactInteger, LosslessJsonNumber } from '../json-number.js';
 
 export interface DecodedConfluentJson {
   schema: Record<string, unknown>;

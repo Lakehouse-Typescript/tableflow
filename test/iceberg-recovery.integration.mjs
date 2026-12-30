@@ -6,7 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { Kafka, logLevel } from 'kafkajs';
 import { decodeParquet } from 'iceberg-typescript/parquet';
-import { DeltaTableWriter } from '../dist/delta-table.js';
+import { DeltaTableWriter } from '../dist/delta/delta-table.js';
 import { TableflowMaterializer } from '../dist/materializer.js';
 import {
   materializeUntil,

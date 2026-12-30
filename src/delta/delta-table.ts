@@ -3,10 +3,10 @@ import { isDeepStrictEqual } from 'node:util';
 import { decodeParquetFile, encodeParquet, type RangeFile } from 'iceberg-typescript/parquet';
 import { deltaParquetByName } from './delta-parquet.js';
 import type { IcebergType as NativeIcebergType, Schema as NativeSchema } from 'iceberg-typescript';
-import type { IcebergType, Schema } from './schema-types.js';
+import type { IcebergType, Schema } from '../schema/schema-types.js';
 import type { WritableFileIO } from 'iceberg-typescript/storage';
-import { parseLosslessJson } from './confluent-json.js';
-import { TableflowError } from './errors.js';
+import { parseLosslessJson } from '../confluent/confluent-json.js';
+import { TableflowError } from '../errors.js';
 import {
   MERGE_FILE_ROWS,
   MERGE_BUCKET_TAG,

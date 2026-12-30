@@ -1,13 +1,13 @@
 import { Buffer } from 'node:buffer';
 import { setTimeout as delay } from 'node:timers/promises';
-import { TableflowError } from './errors.js';
+import { TableflowError } from '../errors.js';
 import {
   fetchSameOrigin,
   HttpRedirectError,
   isPermanentConnectionFailure,
   MAX_TIMER_MS,
   resourceSegment,
-} from './http.js';
+} from '../http.js';
 
 export interface SchemaRegistryClientOptions {
   baseUrl: string;

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { compileJsonSchemaValidator, resolveJsonSchemaReferences } from '../dist/json-schema.js';
+import { compileJsonSchemaValidator, resolveJsonSchemaReferences } from '../dist/schema/json-schema.js';
 import { LosslessJsonNumber } from '../dist/json-number.js';
 
 const drafts = {

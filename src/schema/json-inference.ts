@@ -1,4 +1,4 @@
-import { TableflowError } from './errors.js';
+import { TableflowError } from '../errors.js';
 
 function invalid(path: string, message: string): never {
   throw new TableflowError('INVALID_CONFIG', `Cannot infer JSON schema at ${path}: ${message}`);

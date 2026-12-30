@@ -25,10 +25,10 @@ const hooks = registerHooks({
     };
   },
 });
-const deltaSchema = await import('../dist/delta-schema.js');
-const deltaTable = await import('../dist/delta-table.js');
-const jsonSchema = await import('../dist/json-schema.js');
-const sourceSchemas = await import('../dist/source-schemas.js');
+const deltaSchema = await import('../dist/delta/delta-schema.js');
+const deltaTable = await import('../dist/delta/delta-table.js');
+const jsonSchema = await import('../dist/schema/json-schema.js');
+const sourceSchemas = await import('../dist/schema/source-schemas.js');
 const materializer = await import('../dist/materializer.js');
 hooks.deregister();
 

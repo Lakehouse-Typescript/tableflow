@@ -6,7 +6,7 @@ import {
   deltaSchemaMetadata,
   icebergSchemaFromDelta,
   unionIcebergSchemasByName,
-} from '../dist/delta-schema.js';
+} from '../dist/delta/delta-schema.js';
 
 function schema(fields) {
   return defineSchema(fields);

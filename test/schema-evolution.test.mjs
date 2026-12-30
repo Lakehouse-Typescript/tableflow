@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { SchemaEvolutionTracker } from '../dist/schema-evolution.js';
+import { SchemaEvolutionTracker } from '../dist/schema/schema-evolution.js';
 
 const record = (fields) => ({ type: 'record', fields });
 const field = (name, type, extra = {}) => ({ name, type, ...extra });

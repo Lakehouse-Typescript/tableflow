@@ -8,9 +8,10 @@ import { encodeParquet } from 'iceberg-typescript/parquet';
 
 const parquet = createRequire(import.meta.url).resolve('iceberg-typescript/parquet');
 const parquetUrl = pathToFileURL(parquet).href;
+const deltaTableUrl = new URL('../dist/delta/delta-table.js', import.meta.url).href;
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
-    if (context.parentURL?.endsWith('/dist/delta-table.js') && specifier === 'iceberg-typescript/parquet') {
+    if (context.parentURL === deltaTableUrl && specifier === 'iceberg-typescript/parquet') {
       return { url: 'tableflow-fault:parquet', shortCircuit: true };
     }
     return nextResolve(specifier, context);
@@ -34,7 +35,7 @@ const hooks = registerHooks({
     return nextLoad(url, context);
   },
 });
-const { DeltaTableWriter } = await import('../dist/delta-table.js');
+const { DeltaTableWriter } = await import(deltaTableUrl);
 hooks.deregister();
 
 const location = '/warehouse/orders';

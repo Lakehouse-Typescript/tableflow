@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { decodeConfluentAvro } from '../dist/confluent-avro.js';
+import { decodeConfluentAvro } from '../dist/confluent/confluent-avro.js';
 
 test('decodes Avro floats and doubles from plain Uint8Array views', () => {
   const schema = JSON.stringify({

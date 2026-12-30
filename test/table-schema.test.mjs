@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { normalizeSourceRecord, schemaIsRecord } from '../dist/source-schemas.js';
+import { normalizeSourceRecord, schemaIsRecord } from '../dist/schema/source-schemas.js';
 import {
   sameSchema,
   schemaAllowsHistoricalProjection,
   schemaFieldsRetainedInLatest,
-} from '../dist/table-schema.js';
+} from '../dist/schema/table-schema.js';
 
 const field = (name, type, required = false) => ({ name, type, required });
 const schema = (...fields) => ({ fields });

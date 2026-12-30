@@ -1,8 +1,8 @@
 import type { RestCatalogConnectOptions } from 'iceberg-typescript';
-import type { DeltaFileIO } from './delta-table.js';
+import type { DeltaFileIO } from './delta/delta-table.js';
 import type { KafkaClientOptions } from 'kafka-platform/client';
 import type { KafkaConsumerOptions } from 'kafka-platform/client';
-import type { SchemaRegistryClientOptions } from './schema-registry-client.js';
+import type { SchemaRegistryClientOptions } from './confluent/schema-registry-client.js';
 import { TableflowError } from './errors.js';
 import { MAX_TIMER_MS } from './http.js';
 

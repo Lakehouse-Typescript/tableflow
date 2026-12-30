@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { defineSchema } from 'iceberg-typescript';
 import { encodeParquet } from 'iceberg-typescript/parquet';
-import { deltaParquetByName } from '../dist/delta-parquet.js';
+import { deltaParquetByName } from '../dist/delta/delta-parquet.js';
 
 function ranges(bytes) {
   return {

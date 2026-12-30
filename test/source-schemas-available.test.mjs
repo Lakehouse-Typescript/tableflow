@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { SourceSchemas } from '../dist/source-schemas.js';
+import { SourceSchemas } from '../dist/schema/source-schemas.js';
 
 const schema = JSON.stringify({
   type: 'record',

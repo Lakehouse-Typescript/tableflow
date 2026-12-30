@@ -6,7 +6,7 @@ import {
   jsonSchemaForEvolution,
   normalizeJsonRecord,
   normalizeJsonValue,
-} from '../dist/json-schema.js';
+} from '../dist/schema/json-schema.js';
 import { LosslessJsonNumber } from '../dist/json-number.js';
 
 test('maps JSON Schema records, ordered fields, logical types, Connect types, and maps', () => {

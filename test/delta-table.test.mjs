@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { decodeParquet, encodeParquet } from 'iceberg-typescript/parquet';
 import { defineSchema } from 'iceberg-typescript';
-import { DeltaTableWriter } from '../dist/delta-table.js';
-import { DeltaMergeTargets, mergeBucket } from '../dist/delta-merge.js';
+import { DeltaTableWriter } from '../dist/delta/delta-table.js';
+import { DeltaMergeTargets, mergeBucket } from '../dist/delta/delta-merge.js';
 
 const location = '/warehouse/orders';
 const schema = defineSchema([

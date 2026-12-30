@@ -1,10 +1,10 @@
 import type { FieldDefinition, TypeDefinition } from 'iceberg-typescript';
-import { decodeConfluentFrame } from './confluent-frame.js';
+import { decodeConfluentFrame } from '../confluent/confluent-frame.js';
 import { addProtobufDescriptor, isProtobufDescriptor } from './protobuf-descriptor.js';
 import protobuf from 'protobufjs';
 import type { Field, FieldBase, MapField } from 'protobufjs';
-import { TableflowError } from './errors.js';
-import { getRecordValue, setRecordValue } from './record.js';
+import { TableflowError } from '../errors.js';
+import { getRecordValue, setRecordValue } from '../record.js';
 
 export interface ProtobufSchemaSource {
   schema: string;

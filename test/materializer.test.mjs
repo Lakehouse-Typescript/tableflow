@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { RestCatalog, defineSchema } from 'iceberg-typescript';
 import { KafkaBrokerError, KafkaClient } from 'kafka-platform/client';
-import { SchemaRegistryClient } from '../dist/schema-registry-client.js';
+import { SchemaRegistryClient } from '../dist/confluent/schema-registry-client.js';
 import { TableflowMaterializer } from '../dist/materializer.js';
 
 const tableLocation = '/warehouse/orders';
@@ -1120,7 +1120,7 @@ test('materializes an older record when a future Protobuf schema cannot be proje
 });
 
 test('checks nested historical records against the current Iceberg schema', async (t) => {
-  const { icebergSchemaForSources } = await import('../dist/schema-mapping.js');
+  const { icebergSchemaForSources } = await import('../dist/schema/schema-mapping.js');
   const metadata = [
     'cflt_metadata_topic',
     'cflt_metadata_partition',
@@ -1220,8 +1220,8 @@ test('checks nested historical records against the current Iceberg schema', asyn
 });
 
 test('rejects historical records that cannot fill required current table fields', async (t) => {
-  const { DeltaTableWriter } = await import('../dist/delta-table.js');
-  const { icebergSchemaForSources } = await import('../dist/schema-mapping.js');
+  const { DeltaTableWriter } = await import('../dist/delta/delta-table.js');
+  const { icebergSchemaForSources } = await import('../dist/schema/schema-mapping.js');
   const storage = memoryFileIO();
   const currentValueSchema = {
     type: 'object',
@@ -1284,8 +1284,8 @@ test('rejects historical records that cannot fill required current table fields'
 });
 
 test('keeps a historical record from dropping fields already in the table', async (t) => {
-  const { DeltaTableWriter } = await import('../dist/delta-table.js');
-  const { icebergSchemaForSources } = await import('../dist/schema-mapping.js');
+  const { DeltaTableWriter } = await import('../dist/delta/delta-table.js');
+  const { icebergSchemaForSources } = await import('../dist/schema/schema-mapping.js');
   const storage = memoryFileIO();
   const old = {
     type: 'object',
@@ -1691,7 +1691,7 @@ test('coerces valid JSON logical types and nested values for Delta rows', async 
   const materializer = new TableflowMaterializer(baseConfig(storage.io));
   await materializer.run({ signal: controller.signal });
 
-  const { DeltaTableWriter } = await import('../dist/delta-table.js');
+  const { DeltaTableWriter } = await import('../dist/delta/delta-table.js');
   const snapshot = await new DeltaTableWriter({
     location: tableLocation,
     fileIO: storage.io,
@@ -1982,7 +1982,7 @@ test('preserves a materialization failure that arrives after an abort signal', a
 });
 
 test('rejects an unavailable decoded value and preserves frozen errors during close', async (t) => {
-  const { SourceSchemas } = await import('../dist/source-schemas.js');
+  const { SourceSchemas } = await import('../dist/schema/source-schemas.js');
   installKafka(t, { batches: [[record()]] });
   t.mock.method(SourceSchemas.prototype, 'decode', async () => undefined);
   const materializer = new TableflowMaterializer(baseConfig(memoryFileIO().io));
@@ -2105,8 +2105,8 @@ test('handles Kafka identity races, custom rebalance callbacks, and close failur
 
 test('seeks reset partitions to zero and rejects records older than the Delta checkpoint', async (t) => {
   const storage = memoryFileIO();
-  const { DeltaTableWriter } = await import('../dist/delta-table.js');
-  const { icebergSchemaForSources } = await import('../dist/schema-mapping.js');
+  const { DeltaTableWriter } = await import('../dist/delta/delta-table.js');
+  const { icebergSchemaForSources } = await import('../dist/schema/schema-mapping.js');
   const initialSchema = icebergSchemaForSources(
     undefined,
     {
@@ -2149,8 +2149,8 @@ test('seeks reset partitions to zero and rejects records older than the Delta ch
 });
 
 test('restores assigned partitions when the Delta checkpoint is rewound', async (t) => {
-  const { DeltaTableWriter } = await import('../dist/delta-table.js');
-  const { icebergSchemaForSources } = await import('../dist/schema-mapping.js');
+  const { DeltaTableWriter } = await import('../dist/delta/delta-table.js');
+  const { icebergSchemaForSources } = await import('../dist/schema/schema-mapping.js');
   const storage = memoryFileIO();
   const schema = icebergSchemaForSources(
     undefined,
@@ -2730,7 +2730,7 @@ function icebergConfigWithUpsert() {
 }
 
 test('writes decimal values to Iceberg schemas returned with spaces', async (t) => {
-  const { icebergSchemaForSources } = await import('../dist/schema-mapping.js');
+  const { icebergSchemaForSources } = await import('../dist/schema/schema-mapping.js');
   const avro = {
     type: 'record',
     name: 'Payment',
@@ -2938,8 +2938,8 @@ test('rejoins after a Kafka offset commit rebalance without rewriting durable ro
 });
 
 test('initializes existing uncheckpointed tables through the first commit when enabled', async (t) => {
-  const { icebergSchemaForSources } = await import('../dist/schema-mapping.js');
-  const { DeltaTableWriter } = await import('../dist/delta-table.js');
+  const { icebergSchemaForSources } = await import('../dist/schema/schema-mapping.js');
+  const { DeltaTableWriter } = await import('../dist/delta/delta-table.js');
   const schema = icebergSchemaForSources(
     undefined,
     { format: 'JSON', schema: jsonSchema },
@@ -3271,7 +3271,7 @@ test('uses DEFAULT metadata names and preserves null Kafka metadata in Iceberg r
 });
 
 test('rejects an Iceberg schema update that returns the old schema', async (t) => {
-  const { icebergSchemaForSources } = await import('../dist/schema-mapping.js');
+  const { icebergSchemaForSources } = await import('../dist/schema/schema-mapping.js');
   const old = { type: 'object', properties: { id: { type: 'integer' } }, required: ['id'] };
   const schema = icebergSchemaForSources(
     undefined,
@@ -3672,7 +3672,7 @@ test('retries Kafka offset commits without writing the table again', async (t) =
 });
 
 test('rewinds buffered records when a concurrently created table already contains part of a batch', async (t) => {
-  const { icebergSchemaForSources } = await import('../dist/schema-mapping.js');
+  const { icebergSchemaForSources } = await import('../dist/schema/schema-mapping.js');
   const schema = icebergSchemaForSources(
     undefined,
     { format: 'JSON', schema: jsonSchema },
@@ -3729,7 +3729,7 @@ test('rewinds buffered records when a concurrently created table already contain
 });
 
 test('rewinds a batch when an Iceberg schema update observes a newer checkpoint', async (t) => {
-  const { icebergSchemaForSources } = await import('../dist/schema-mapping.js');
+  const { icebergSchemaForSources } = await import('../dist/schema/schema-mapping.js');
   const schema = icebergSchemaForSources(
     undefined,
     {

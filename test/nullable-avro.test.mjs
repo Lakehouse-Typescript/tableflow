@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { decodeConfluentAvro } from '../dist/confluent-avro.js';
+import { decodeConfluentAvro } from '../dist/confluent/confluent-avro.js';
 
 const schema = JSON.stringify({
   type: 'record',

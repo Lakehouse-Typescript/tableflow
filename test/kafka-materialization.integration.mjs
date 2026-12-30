@@ -14,7 +14,7 @@ import { KafkaBrokerServer, formatKafkaStorage, generateKafkaUuid } from 'kafka-
 import { KafkaClient } from 'kafka-platform/client';
 import { decodeParquet } from 'iceberg-typescript/parquet';
 import { RestCatalog } from 'iceberg-typescript';
-import { DeltaTableWriter } from '../dist/delta-table.js';
+import { DeltaTableWriter } from '../dist/delta/delta-table.js';
 import { TableflowMaterializer } from '../dist/materializer.js';
 
 const execute = promisify(execFile);

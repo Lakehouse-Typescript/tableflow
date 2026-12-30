@@ -8,7 +8,7 @@ import {
   protobufFieldDefinitions,
   protobufMessageIsRecord,
   protobufSchemaForMessage,
-} from '../dist/protobuf-schema.js';
+} from '../dist/schema/protobuf-schema.js';
 
 const source = `syntax = "proto3";
 package shop;

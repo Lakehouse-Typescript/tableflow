@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { SchemaRegistryClient, SchemaRegistrySchemaNotFoundError } from '../dist/schema-registry-client.js';
+import { SchemaRegistryClient, SchemaRegistrySchemaNotFoundError } from '../dist/confluent/schema-registry-client.js';
 
 function response(value, status = 200) {
   return new Response(typeof value === 'string' ? value : JSON.stringify(value), {

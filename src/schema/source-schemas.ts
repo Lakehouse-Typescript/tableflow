@@ -1,28 +1,28 @@
 import type { FieldDefinition } from 'iceberg-typescript';
 import { expandAvroReferences, type AvroReferenceDefinition } from './avro-references.js';
 import type { Schema } from './schema-types.js';
-import type { TableflowMaterializerConfig } from './config.js';
-import { SchemaRegistryClient, SchemaRegistrySchemaNotFoundError } from './schema-registry-client.js';
+import type { TableflowMaterializerConfig } from '../config.js';
+import { SchemaRegistryClient, SchemaRegistrySchemaNotFoundError } from '../confluent/schema-registry-client.js';
 import type {
   LatestSchemaResponse,
   SchemaLookupResponse,
   SchemaReference,
   SchemaSubjectVersionResponse,
-} from './schema-registry-client.js';
+} from '../confluent/schema-registry-client.js';
 import { avroFieldsForRecord, debeziumImageSchema, normalizeAvroRecord } from './avro-schema.js';
-import { decodeConfluentJson, decodeJsonPayload, parseLosslessJson } from './confluent-json.js';
+import { decodeConfluentJson, decodeJsonPayload, parseLosslessJson } from '../confluent/confluent-json.js';
 import type { JsonSchemaReference, JsonSchemaValidator } from './json-schema.js';
 import {
   avroRootForMapping,
   confluentSchemaId,
   decodeConfluentAvro,
   hasConfluentSchemaId,
-} from './confluent-avro.js';
-import { TableflowError } from './errors.js';
+} from '../confluent/confluent-avro.js';
+import { TableflowError } from '../errors.js';
 import { inferJsonSchema } from './json-inference.js';
-import { LosslessJsonNumber } from './json-number.js';
-import { BoundedMap } from './bounded-map.js';
-import { getRecordValue } from './record.js';
+import { LosslessJsonNumber } from '../json-number.js';
+import { BoundedMap } from '../bounded-map.js';
+import { getRecordValue } from '../record.js';
 import {
   compileJsonSchemaValidator,
   jsonSchemaForEvolution,

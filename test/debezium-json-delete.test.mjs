@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { localFileIO } from 'iceberg-typescript/storage';
 import { TableflowMaterializer } from 'tableflow';
-import { DeltaTableWriter } from '../dist/delta-table.js';
+import { DeltaTableWriter } from '../dist/delta/delta-table.js';
 import { installPartitionedKafka } from './support/partitioned-kafka.mjs';
 
 async function fixture(t) {

@@ -1,6 +1,6 @@
 import { hash } from 'node:crypto';
-import { parseLosslessJson } from './confluent-json.js';
-import { TableflowError } from './errors.js';
+import { parseLosslessJson } from '../confluent/confluent-json.js';
+import { TableflowError } from '../errors.js';
 
 export const MERGE_BUCKETS = 32;
 export const MERGE_FILE_ROWS = 10_000;
