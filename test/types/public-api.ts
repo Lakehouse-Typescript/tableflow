@@ -1,8 +1,15 @@
 import type {
   DeltaFileIO,
+  SchemaRegistryClientOptions,
+  TableflowCatalogConfig,
+  TableflowDeltaConfig,
+  TableflowDeltaMaterializerConfig,
+  TableflowIcebergMaterializerConfig,
   TableflowMaterializerConfig,
   TableflowMaterializerEvent,
+  TableflowMaterializerMetric,
   TableflowMaterializerObserver,
+  TableflowTableFormat,
 } from '../../src/index.js';
 
 type Assert<T extends true> = T;
@@ -25,6 +32,8 @@ export type RetryHasError = Assert<
     : false
 >;
 export type DefaultIsIceberg = Assert<AcceptsConfig<IcebergConfig>>;
+export type IcebergRequiresCatalog = Assert<IsRequired<TableflowIcebergMaterializerConfig, 'catalog'>>;
+export type DeltaRequiresStorage = Assert<IsRequired<TableflowDeltaMaterializerConfig, 'delta'>>;
 export type DeltaWithLocalStorageIsValid = Assert<AcceptsConfig<DeltaConfig>>;
 export type DeltaNeedsStorage = Assert<
   AcceptsConfig<ConfigBase & { table: { format: 'DELTA' }; delta: { location: string } }> extends false
@@ -41,17 +50,34 @@ export type DeltaWithAdapterIsValid = Assert<
 
 export const config = {
   kafka: { brokers: ['localhost:9092'], topic: 'orders', groupId: 'orders' },
-  schemaRegistry: { baseUrl: 'http://localhost:8081' },
-  delta: { location: 'file:///warehouse/orders', allowLocalFileIO: true },
+  schemaRegistry: { baseUrl: 'http://localhost:8081' } satisfies SchemaRegistryClientOptions,
+  delta: { location: 'file:///warehouse/orders', allowLocalFileIO: true } satisfies TableflowDeltaConfig,
   table: { namespace: ['analytics'], format: 'DELTA', batch: { maxRecords: 1000, maxWaitMs: 500 } },
-} satisfies TableflowMaterializerConfig;
+} satisfies TableflowDeltaMaterializerConfig;
+
+export const icebergConfig = {
+  kafka: config.kafka,
+  schemaRegistry: config.schemaRegistry,
+  catalog: { url: 'http://localhost:8181' } satisfies TableflowCatalogConfig,
+  table: { namespace: ['analytics'] },
+} satisfies TableflowIcebergMaterializerConfig;
+
+export const started = {
+  type: 'started',
+  topic: 'orders',
+  table: 'orders',
+} satisfies Extract<TableflowMaterializerEvent, { type: 'started' }>;
+
+export function metricLabels(metric: TableflowMaterializerMetric): [string, TableflowTableFormat] {
+  return [metric.labels.topic, metric.labels.format];
+}
 
 export const observer = {
   onEvent(event) {
     if (event.type === 'retry') console.log(event.delayMs, event.error);
   },
   onMetric(metric) {
-    console.log(metric.name, metric.value);
+    console.log(metric.name, metric.value, metricLabels(metric));
   },
 } satisfies TableflowMaterializerObserver;
 

@@ -19,6 +19,7 @@ import type {
 } from 'kafka-platform/client';
 import { KafkaClient } from 'kafka-platform/client';
 import { SchemaRegistryClient } from './confluent/schema-registry-client.js';
+import type { TableflowTableFormat } from './cloud-client.js';
 import type { DeltaFileIO } from './delta/delta-table.js';
 import { validateConfig } from './config.js';
 import type { TableflowMaterializerConfig } from './config.js';
@@ -521,7 +522,8 @@ function statusJson(status: Omit<TableflowMaterializerStatus, 'toJSON'>): Tablef
 }
 
 export type TableflowMaterializerEvent =
-  | { type: 'started' | 'stopped'; topic: string; table: string }
+  | { type: 'started'; topic: string; table: string }
+  | { type: 'stopped'; topic: string; table: string }
   | { type: 'retry'; topic: string; attempt: number; delayMs: number; error: unknown }
   | { type: 'committed'; topic: string; records: number; written: number; at: string }
   | { type: 'stalled'; topic: string; since: string; stall: TableflowStall }
@@ -530,13 +532,15 @@ export type TableflowMaterializerEvent =
   | { type: 'checkpoint_failed'; topic: string; error: unknown }
   | { type: 'failed'; topic: string; error: unknown };
 
+export interface TableflowMaterializerMetric {
+  name: 'records_read' | 'records_written' | 'records_skipped' | 'commits' | 'retries' | 'stalls';
+  value: number;
+  labels: Readonly<Record<string, string> & { topic: string; format: TableflowTableFormat }>;
+}
+
 export interface TableflowMaterializerObserver {
   onEvent?: (event: TableflowMaterializerEvent) => void;
-  onMetric?: (metric: {
-    name: 'records_read' | 'records_written' | 'records_skipped' | 'commits' | 'retries' | 'stalls';
-    value: number;
-    labels: Readonly<Record<string, string>>;
-  }) => void;
+  onMetric?: (metric: TableflowMaterializerMetric) => void;
 }
 
 function isAbortFailure(cause: unknown, signal?: AbortSignal): boolean {
@@ -1879,10 +1883,7 @@ export class TableflowMaterializer {
     }
   }
 
-  #emitMetric(
-    name: 'records_read' | 'records_written' | 'records_skipped' | 'commits' | 'retries' | 'stalls',
-    value: number,
-  ): void {
+  #emitMetric(name: TableflowMaterializerMetric['name'], value: number): void {
     try {
       this.#observer.onMetric?.({
         name,

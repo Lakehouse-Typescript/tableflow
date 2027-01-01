@@ -50,7 +50,7 @@ interface TableflowMaterializerBaseConfig {
   >;
 }
 
-interface TableflowCatalogConfig {
+export interface TableflowCatalogConfig {
   url: string;
   token?: string;
   oauth2?: RestCatalogConnectOptions['oauth2'];
@@ -61,7 +61,7 @@ interface TableflowCatalogConfig {
   fileIO?: NonNullable<RestCatalogConnectOptions['fileIO']>;
 }
 
-type TableflowDeltaConfig = { location: string } & (
+export type TableflowDeltaConfig = { location: string } & (
   { fileIO: DeltaFileIO; allowLocalFileIO?: boolean } | { fileIO?: never; allowLocalFileIO: true }
 );
 
@@ -85,11 +85,20 @@ type TableflowTableConfig = {
     | { recordFailureStrategy: 'DEAD_LETTER'; deadLetterTopic: string }
   );
 
-export type TableflowMaterializerConfig = TableflowMaterializerBaseConfig &
-  (
-    | { table: TableflowTableConfig & { format?: 'ICEBERG' }; catalog: TableflowCatalogConfig; delta?: never }
-    | { table: TableflowTableConfig & { format: 'DELTA' }; delta: TableflowDeltaConfig; catalog?: never }
-  );
+export type TableflowIcebergMaterializerConfig = TableflowMaterializerBaseConfig & {
+  table: TableflowTableConfig & { format?: 'ICEBERG' };
+  catalog: TableflowCatalogConfig;
+  delta?: never;
+};
+
+export type TableflowDeltaMaterializerConfig = TableflowMaterializerBaseConfig & {
+  table: TableflowTableConfig & { format: 'DELTA' };
+  delta: TableflowDeltaConfig;
+  catalog?: never;
+};
+
+export type TableflowMaterializerConfig =
+  TableflowIcebergMaterializerConfig | TableflowDeltaMaterializerConfig;
 
 export type TableflowJsonSchemaSource =
   { type: 'JSON'; schema: Record<string, unknown> } | { type: 'JSON_SAMPLE'; samples: readonly unknown[] };

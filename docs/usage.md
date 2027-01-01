@@ -52,6 +52,12 @@ checkpoint. The default behavior is still to stop on the first invalid record.
 
 ## Use the TypeScript API
 
+Use `TableflowIcebergMaterializerConfig` or `TableflowDeltaMaterializerConfig`
+when a helper builds settings for a specific destination. The shared
+`TableflowMaterializerConfig` accepts either destination. Every
+`TableflowMaterializerMetric` includes the source topic and table format in
+`labels.topic` and `labels.format`.
+
 The API gives your application control over configuration, shutdown, and
 materializer status:
 
