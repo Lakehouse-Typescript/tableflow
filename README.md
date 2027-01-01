@@ -28,7 +28,7 @@ The CLI appends records by default. For a stream keyed by record ID, use UPSERT 
 
 ## Run the local pipeline
 
-From the repository root, use npm, OpenSSL and Python 3 with `venv`. The first run downloads a temporary catalog and PyIceberg.
+Use npm and OpenSSL from the repository root. The catalog is a development dependency installed by `npm ci`.
 
 ```sh
 npm ci
@@ -37,7 +37,7 @@ npm run example:iceberg
 
 Kafka receives 1,000 orders across three partitions. Tableflow writes them to Iceberg, then resumes from its checkpoint to process 500 more.
 
-TypeScript and PyIceberg each verify **1,500 orders**, their offsets and the total in cents. The script stops the services and removes its temporary files on exit.
+TypeScript verifies **1,500 orders**, their offsets and the total in cents. Add `-- --pyiceberg` for an independent read with [preinstalled PyIceberg](docs/pipeline-example.md). The script stops the services and removes its temporary files on exit.
 
 ## Command line
 

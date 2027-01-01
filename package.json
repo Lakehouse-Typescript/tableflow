@@ -96,6 +96,7 @@
     "@types/node": "^22.20.0",
     "eslint": "^10.17.0",
     "globals": "^17.15.0",
+    "iceberg-catalog": "^0.10.0",
     "kafkajs": ">=2.2.4",
     "oxlint": ">=1.95.0",
     "prettier": "^3.10.3",

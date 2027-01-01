@@ -2,7 +2,10 @@ import type { FieldDefinition } from 'iceberg-typescript';
 import { expandAvroReferences, type AvroReferenceDefinition } from './avro-references.js';
 import type { Schema } from './schema-types.js';
 import type { TableflowMaterializerConfig } from '../config.js';
-import { SchemaRegistryClient, SchemaRegistrySchemaNotFoundError } from '../confluent/schema-registry-client.js';
+import {
+  SchemaRegistryClient,
+  SchemaRegistrySchemaNotFoundError,
+} from '../confluent/schema-registry-client.js';
 import type {
   LatestSchemaResponse,
   SchemaLookupResponse,

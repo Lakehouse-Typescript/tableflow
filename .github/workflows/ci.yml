@@ -61,14 +61,10 @@ jobs:
         run: node --test test/schema-registry.integration.test.mjs
       - name: Run Kafka materialization and restart
         run: node --test test/kafka-materialization.integration.mjs
-      - name: Install Iceberg Catalog
-        run: |
-          mkdir -p "$RUNNER_TEMP/iceberg-catalog"
-          npm install --prefix "$RUNNER_TEMP/iceberg-catalog" --no-save --ignore-scripts --no-audit --no-fund 'iceberg-catalog@>=0.6.1'
       - name: Verify registry evolution into Iceberg
         run: node --test --test-name-pattern=ICEBERG test/kafka-materialization.integration.mjs
         env:
-          ICEBERG_CATALOG_CLI: ${{ runner.temp }}/iceberg-catalog/node_modules/iceberg-catalog/dist/cli.js
+          ICEBERG_CATALOG_CLI: node_modules/iceberg-catalog/dist/cli.js
 
   streaming-compatibility:
     name: Streaming compatibility (${{ matrix.dependencies }})
@@ -109,4 +105,7 @@ jobs:
           KAFKA_BROKERS: localhost:9092
       - name: Read the example with PyIceberg
         if: matrix.dependencies == 'latest'
-        run: npm run example:iceberg
+        run: |
+          python3 -m venv "$RUNNER_TEMP/tableflow-python"
+          "$RUNNER_TEMP/tableflow-python/bin/python" -m pip install 'pyiceberg[pyarrow]>=0.10.0'
+          PYICEBERG_PYTHON="$RUNNER_TEMP/tableflow-python/bin/python" npm run example:iceberg

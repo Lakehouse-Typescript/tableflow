@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { confluentSchemaId, decodeConfluentAvro, hasConfluentSchemaId } from '../dist/confluent/confluent-avro.js';
+import {
+  confluentSchemaId,
+  decodeConfluentAvro,
+  hasConfluentSchemaId,
+} from '../dist/confluent/confluent-avro.js';
 import { decodeConfluentJson, parseLosslessJson } from '../dist/confluent/confluent-json.js';
 import { LosslessJsonNumber } from '../dist/json-number.js';
 import { TableflowError } from '../dist/errors.js';

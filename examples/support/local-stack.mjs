@@ -2,11 +2,12 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { KafkaBrokerServer, formatKafkaStorage, generateKafkaUuid } from 'kafka-platform';
 import { KafkaClient } from 'kafka-platform/client';
@@ -64,25 +65,9 @@ async function waitForCatalog(url, child) {
   throw new Error(`Catalog did not start: ${output}`);
 }
 
-async function catalogExecutable(root) {
+function catalogExecutable() {
   if (process.env.ICEBERG_CATALOG_CLI) return resolve(process.env.ICEBERG_CATALOG_CLI);
-  const prefix = join(root, 'catalog-tools');
-  await mkdir(prefix);
-  await execute(
-    'npm',
-    [
-      'install',
-      '--prefix',
-      prefix,
-      '--no-save',
-      '--ignore-scripts',
-      '--no-audit',
-      '--no-fund',
-      'iceberg-catalog@>=0.6.1',
-    ],
-    { timeout: 180_000, maxBuffer: 8 * 1024 * 1024 },
-  );
-  return join(prefix, 'node_modules', 'iceberg-catalog', 'dist', 'cli.js');
+  return fileURLToPath(new URL('./dist/cli.js', import.meta.resolve('iceberg-catalog/package.json')));
 }
 
 export function amountFor(id) {
@@ -170,7 +155,8 @@ export async function startLocalStack({ brokers: externalBrokers } = {}) {
     }
   };
   try {
-    const [cli, catalogPort] = await Promise.all([catalogExecutable(root), freePort()]);
+    const cli = catalogExecutable();
+    const catalogPort = await freePort();
     let brokers = externalBrokers;
     if (!brokers?.length) {
       const embedded = await startEmbeddedBroker(root);
