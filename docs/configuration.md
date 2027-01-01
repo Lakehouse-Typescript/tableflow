@@ -42,15 +42,15 @@ version.
 
 ## Kafka
 
-| Setting | Required | Default | Purpose |
+| Setting | Requirement | Default | Purpose |
 | --- | --- | --- | --- |
-| `kafka.brokers` | Yes | — | Kafka broker addresses used to connect to the cluster. |
-| `kafka.topic` | Yes | — | Topic that Tableflow reads. |
-| `kafka.groupId` | Yes | — | Consumer group used for this materialization. |
-| `kafka.autoOffsetReset` | No | `earliest` | Start at the beginning or at new records when the group has no committed offset and the table has no source checkpoint. |
-| `consumer` | No | Kafka client defaults, with `isolationLevel: read_committed` | Consumer options supported by [`kafka-platform`](https://github.com/Lakehouse-Typescript/kafka-platform). Tableflow controls offset commits after table writes. Set `isolationLevel: read_uncommitted` to include records from open or aborted transactions. |
-| `stallTimeoutMs` | No | `300000` | Time without commit progress for an active batch before reporting a stall. Set to zero to disable reporting. |
-| `maxBufferedBytes` | No | `268435456` | Maximum estimated bytes of Kafka records retained for batching. Oversized input stops materialization before its offsets are committed. |
+| `kafka.brokers` | Required | Set explicitly | Kafka broker addresses used to connect to the cluster. |
+| `kafka.topic` | Required | Set explicitly | Topic that Tableflow reads. |
+| `kafka.groupId` | Required | Set explicitly | Consumer group used for this materialization. |
+| `kafka.autoOffsetReset` | Optional | `earliest` | Start at the beginning or at new records when both the group offset and the table checkpoint are unset. |
+| `consumer` | Optional | Kafka client defaults, with `isolationLevel: read_committed` | Consumer options supported by [`kafka-platform`](https://github.com/Lakehouse-Typescript/kafka-platform). Tableflow controls offset commits after table writes. Set `isolationLevel: read_uncommitted` to include records from open or aborted transactions. |
+| `stallTimeoutMs` | Optional | `300000` | How long an active batch can wait for commit progress before reporting a stall. Set to zero to turn reporting off. |
+| `maxBufferedBytes` | Optional | `268435456` | Maximum estimated bytes of Kafka records retained for batching. Oversized input stops materialization before its offsets are committed. |
 
 The `kafka` object also accepts the Kafka client connection options, including
 TLS and SASL settings supported by `kafka-platform`.
@@ -84,7 +84,7 @@ For raw JSON, provide a schema for the value directly
 ```
 
 The same setting is available for JSON object keys. Each role can use an inline
-schema or a registry subject. Keys without a schema remain available as bytes.
+schema or a registry subject. Keys default to raw bytes when the schema is omitted.
 For development, `{"type":"JSON_SAMPLE","samples":[{"id":1,"amount":100}]}`
 infers a schema from supplied examples. Include representative values for optional
 fields, nested objects, and array items. The inferred schema stays fixed for
@@ -120,7 +120,7 @@ Set `schemaSubjects.key` or `schemaSubjects.value` to use different subjects.
 | `schemaRegistry.latestSchemaCacheMs` | `0` | How long to reuse the latest schema across poll batches; `0` refreshes on each poll batch. |
 
 Set a role to `CONFLUENT` when all records for that role use Confluent framing,
-or `RAW` when they contain schema data without a Confluent header. Inline JSON
+or `RAW` for schema data with the Confluent header omitted. Inline JSON
 sources use raw JSON. Supported Schema Registry types are Avro, JSON Schema, and Protobuf.
 In `AUTO`, a value beginning with byte `0x00` and at least five bytes is treated
 as framed. Set `wireFormat.value` to `RAW` for raw Avro values with that prefix.
@@ -132,21 +132,21 @@ accept a bearer `token`, `oauth2` settings, `warehouse`, catalog `properties`,
 custom `headers`, and a `fileIO` adapter. `catalog.allowLocalFileIO: true`
 enables the local adapter for development.
 
-| Setting | Required | Default | Purpose |
+| Setting | Requirement | Default | Purpose |
 | --- | --- | --- | --- |
-| `table.namespace` | Yes | — | Iceberg namespace used for the table. |
-| `table.name` | No | Kafka topic name | Iceberg table name. |
-| `table.format` | No | `ICEBERG` | Selects Iceberg or Delta output. |
-| `table.valueEnvelope` | No | Plain row | Use [`DEBEZIUM`](materialization.md#debezium-json) with `UPSERT` and an inline JSON after schema or a [registered Avro envelope](postgres-iceberg.md). |
-| `table.writeMode` | No | `APPEND` | Selects append or keyed upsert writes. |
-| `table.icebergMergeOnRead` | No | `false` | Enables Iceberg merge-on-read for UPSERT and sets the table's `write.merge.mode` property. |
-| `table.recordFailureStrategy` | No | `FAIL` | Stop on invalid records (`FAIL`), skip them (`SKIP`), or save them in Kafka before continuing (`DEAD_LETTER`). |
-| `table.deadLetterTopic` | Only for `DEAD_LETTER` | None | Destination topic on the source Kafka cluster. |
-| `table.metadataColumnNamingScheme` | No | `PORTABLE` | Selects the source metadata column names. |
-| `table.allowUncheckpointedExistingTable` | No | `false` | Allow an existing table with no saved Tableflow checkpoint to begin from the configured Kafka group position. |
-| `table.batch.maxRecords` | No | `10000` | Maximum records per table commit. |
-| `table.batch.maxBytes` | No | `33554432` | Estimated working bytes per table commit. |
-| `table.batch.maxWaitMs` | No | `1000` with `table.batch`, `25` for default UPSERT batching | Maximum time to collect a batch. |
+| `table.namespace` | Required | Set explicitly | Iceberg namespace used for the table. |
+| `table.name` | Optional | Kafka topic name | Iceberg table name. |
+| `table.format` | Optional | `ICEBERG` | Selects Iceberg or Delta output. |
+| `table.valueEnvelope` | Optional | Plain row | Use [`DEBEZIUM`](materialization.md#debezium-json) with `UPSERT` and an inline JSON after schema or a [registered Avro envelope](postgres-iceberg.md). |
+| `table.writeMode` | Optional | `APPEND` | Selects append or keyed upsert writes. |
+| `table.icebergMergeOnRead` | Optional | `false` | Enables Iceberg merge-on-read for UPSERT and sets the table's `write.merge.mode` property. |
+| `table.recordFailureStrategy` | Optional | `FAIL` | Stop on invalid records (`FAIL`), skip them (`SKIP`), or save them in Kafka before continuing (`DEAD_LETTER`). |
+| `table.deadLetterTopic` | Required for `DEAD_LETTER` | Set explicitly | Destination topic on the source Kafka cluster. |
+| `table.metadataColumnNamingScheme` | Optional | `PORTABLE` | Selects the source metadata column names. |
+| `table.allowUncheckpointedExistingTable` | Optional | `false` | Start an existing table at the configured Kafka group position before its first Tableflow checkpoint. |
+| `table.batch.maxRecords` | Optional | `10000` | Maximum records per table commit. |
+| `table.batch.maxBytes` | Optional | `33554432` | Estimated working bytes per table commit. |
+| `table.batch.maxWaitMs` | Optional | `1000` with `table.batch`, `25` for default UPSERT batching | Maximum time to collect a batch. |
 
 Set `table.batch` to collect records across polls, for example
 `{"maxRecords": 5000, "maxBytes": 33554432, "maxWaitMs": 2000}`. The default
@@ -159,7 +159,7 @@ Full batches already in the buffer are committed before the next poll.
 `SKIP` and `DEAD_LETTER` apply to invalid Kafka record payloads, keys, required
 values, and records whose schema ID the registry confirms is unregistered.
 Both save skipped offsets with the rest of the batch, including an empty commit
-when an output table exists and the batch produces no rows. Schema Registry,
+for an existing output table when every row is skipped. Schema Registry,
 catalog, and storage failures remain visible as run failures. The materializer
 status reports the skipped record count and the latest skipped record's topic,
 partition, offset, and error.
@@ -186,8 +186,8 @@ options in your existing `table` object in the CLI or TypeScript configuration.
 For example, if offsets 10 and 12 are valid and 11 is malformed, Tableflow sends
 11 to `orders.rejected`. It waits for Kafka acknowledgements (`acks: -1`) for
 every destination partition before writing the valid rows and checkpoint 13.
-This also applies to a batch with no valid rows. If delivery fails, the batch
-stays uncommitted. Transient failures retry with backoff. Leave
+This also applies when every record goes to the dead-letter topic. The batch
+stays pending until delivery succeeds. Transient errors trigger retries with backoff. Leave
 `kafka.transactionalId` unset and `kafka.enable2Pc` disabled.
 
 Delivery is **at least once**. A restart or rebalance after publication and
@@ -257,5 +257,5 @@ passed through `catalog.fileIO` for Iceberg output.
 
 The CLI uses the JSON values as written. Generate the file from your secret
 store or environment when a configuration contains credentials. The TypeScript
-API can build the config directly from environment variables and pass secrets
-without writing them into a file.
+API can build the config directly from environment variables and keep secrets
+in memory.

@@ -1,4 +1,6 @@
-# Tableflow — Local and cloud configuration
+# Tableflow local and cloud configuration
+
+<a id="tableflow--local-and-cloud-configuration"></a>
 
 [Project and setup](../README.md)
 

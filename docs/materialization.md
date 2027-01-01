@@ -87,12 +87,13 @@ If a file's partition bounds are ambiguous, Delta reads the file to find matches
 For a large tagged file with only pending deletes, a range-capable storage
 adapter reads the key and partition columns first. A matching delete triggers
 a full read to preserve the other rows.
-For files with a v1 bucket tag and up to 10,000 rows, a scan can avoid
-rewriting the file when no key and partition match. Delta keeps full files
-in place and packs smaller files with incoming rows for the same bucket.
-Unmatched tombstones can therefore advance the Kafka checkpoint without
-rewriting those files. Legacy files without a valid tag and files larger
-than 10,000 rows still stream through the rewrite when selected.
+For files with a v1 bucket tag and up to 10,000 rows, a scan can keep
+the file intact when it finds zero matching key and partition pairs.
+Delta keeps full files in place and packs smaller files with incoming
+rows for the same bucket.
+Unmatched tombstones can therefore advance the Kafka checkpoint while
+preserving those files. Selected files with absent or invalid legacy tags
+and files larger than 10,000 rows stream through the rewrite.
 
 For Iceberg UPSERT, set `table.icebergMergeOnRead` to `true` to use
 merge-on-read on format version 2 or later. New tables use version 2 and
@@ -262,7 +263,7 @@ that progress into the first table checkpoint. Reading idle positions uses
 Tableflow retries temporary lookup failures before writing the batch. A
 permanent lookup error stops the worker and preserves both checkpoints.
 With older clients, or if a worker stops before its first commit, a partition
-without a saved checkpoint starts at the earliest available offset. Delta RESTORE
+starts at the earliest available offset until its first saved checkpoint. Delta RESTORE
 uses the offsets saved with its target version. When the source checkpoint is
 missing, Tableflow reports the restored version so you can recover the offsets
 before processing continues.
@@ -278,7 +279,7 @@ Several workers can share the same Kafka consumer group and output table.
 Each worker refreshes the table checkpoint before writing and rewinds affected
 batches when a concurrent commit advances their offsets. Use the same group
 ID and source configuration on every worker.
-On first startup, a legacy checkpoint without a recorded cluster ID binds to
+On first startup, a legacy checkpoint with an unset cluster ID binds to
 the configured cluster; later cluster changes are detected before materializing
 more records.
 Restoring either format to an empty Tableflow snapshot resumes the assigned
