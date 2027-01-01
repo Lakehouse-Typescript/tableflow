@@ -1,7 +1,7 @@
 import { Buffer } from 'node:buffer';
 import { createRequire } from 'node:module';
-import { pathToFileURL } from 'node:url';
-const require = createRequire(import.meta.url);
+import { dirname, join } from 'node:path';
+
 interface Datum {
   decode(bytes: Buffer): unknown;
 }
@@ -15,12 +15,14 @@ interface InternalDatum {
 interface InternalModule {
   compile(schema: unknown): InternalDatum;
 }
-const entry = pathToFileURL(require.resolve('avro-type'));
-const avro = (await import(entry.href)) as AvroModule;
+function loadCompiler(): CompileDatum {
+  const require = createRequire(import.meta.url);
+  const avro = require('avro-type') as AvroModule;
+  if (avro.compileAvroDatum) return avro.compileAvroDatum;
 
-async function legacyCompiler(): Promise<CompileDatum> {
-  // The 0.1 release exposes file codecs through its public entry point.
-  const legacy = (await import(new URL('./avro/type.js', entry).href)) as InternalModule;
+  // Version 0.1 exposes its datum compiler beside the file codecs.
+  const path = join(dirname(require.resolve('avro-type')), 'avro/type.js');
+  const legacy = require(path) as InternalModule;
   return (schema) => {
     const datum = legacy.compile(schema);
     return {
@@ -29,11 +31,12 @@ async function legacyCompiler(): Promise<CompileDatum> {
   };
 }
 
-const compileDatum = avro.compileAvroDatum ?? (await legacyCompiler());
+let compileDatum: CompileDatum | undefined;
 const cache = new Map<string, Datum>();
 function compiled(text: string): Datum {
   let datum = cache.get(text);
   if (datum !== undefined) return datum;
+  compileDatum ??= loadCompiler();
   datum = compileDatum(JSON.parse(text) as unknown);
   if (cache.size >= 256) cache.delete(cache.keys().next().value!);
   cache.set(text, datum);
