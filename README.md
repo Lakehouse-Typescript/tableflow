@@ -12,7 +12,7 @@ Node.js 22.15+ · [`tableflow` on npm](https://www.npmjs.com/package/tableflow) 
 
 ## Quick start
 
-Starting from scratch? [Run the local example](#run-the-local-pipeline) to start Kafka and an Iceberg catalog together. If you already have a broker, install Tableflow in your application.
+[Run the local pipeline](#run-the-local-pipeline) to start Kafka and an Iceberg catalog together and verify 1,500 orders across a restart. If you already have a broker, install Tableflow in your application.
 
 ```sh
 npm install tableflow
@@ -41,13 +41,24 @@ TypeScript and PyIceberg each verify **1,500 orders**, their offsets and the tot
 
 ## Command line
 
-Use `npx tableflow --help` for options and `npx tableflow --version` to check the installed version.
+Run `npx tableflow --help` to see available options. Run `npx tableflow --version` to check the installed version.
 
 Use `--config` to point to a separate configuration for each topic. To inspect what a reader will see, follow the [Kafka sink walkthrough](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/kafka-to-lakehouse.md) from a source offset to a committed table snapshot.
 
 ## Install from source
 
-From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `tableflow` CLI.
+### Run the local CLI
+
+After `npm install` and `npm run build` in the repository root, use these commands to see the options and version for `tableflow`.
+
+```sh
+npm run --silent cli -- --help
+npm run --silent cli -- --version
+```
+
+### Test the npm archive
+
+Pack the checkout and install the archive in a temporary project. The final command prints the version of `tableflow` from that project.
 
 ```sh
 npm install

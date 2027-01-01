@@ -1,5 +1,7 @@
 # Releasing
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](usage.md)
+
 Update the version in `package.json` and the lockfile. Run the release checks
 from a clean checkout of the release commit.
 

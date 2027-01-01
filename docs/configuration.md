@@ -1,5 +1,9 @@
 # Configuration
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](usage.md)
+
+[Basic Iceberg configuration](#basic-iceberg-configuration) · [Kafka](#kafka) · [JSON schemas and Schema Registry](#json-schemas-and-schema-registry) · [Iceberg output](#iceberg-output) · [Dead-letter topic](#dead-letter-topic) · [Delta output](#delta-output) · [Credentials](#credentials)
+
 The CLI reads a JSON configuration file. The TypeScript API accepts the same
 settings as a `TableflowMaterializerConfig` object.
 

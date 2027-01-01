@@ -1,5 +1,7 @@
 # Confluent Tableflow Cloud API
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](usage.md)
+
 `TableflowCloudClient` provides typed access to the Confluent Tableflow v1 API.
 It supports region lookup, topic management, and catalog integration
 management.

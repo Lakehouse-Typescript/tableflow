@@ -1,5 +1,7 @@
 # Local Iceberg pipeline
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](usage.md)
+
 From the Tableflow checkout, run `npm ci` and then `npm run example:iceberg`.
 The example requires Node.js 22.15 or later, npm, OpenSSL, Python 3 with
 `venv`, and network access to install the isolated catalog and PyIceberg.

@@ -1,5 +1,9 @@
 # Materialization
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](usage.md)
+
+[Schema mapping](#schema-mapping) · [APPEND and UPSERT](#append-and-upsert) · [Debezium Avro](#debezium-avro) · [Debezium JSON](#debezium-json) · [Checkpoints and restart](#checkpoints-and-restart)
+
 Tableflow reads one Kafka topic, decodes records with inline JSON schemas or
 Schema Registry, and writes them to Iceberg or Delta. A table stores the decoded
 value fields, an encoded Kafka key, and source metadata.

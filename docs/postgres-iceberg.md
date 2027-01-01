@@ -1,5 +1,7 @@
 # PostgreSQL changes to Iceberg
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](usage.md)
+
 Use a disposable PostgreSQL database with logical replication enabled, Kafka,
 a Confluent-compatible Schema Registry, Kafka Connect with the Debezium
 PostgreSQL connector and Confluent Avro converters, and an Iceberg REST

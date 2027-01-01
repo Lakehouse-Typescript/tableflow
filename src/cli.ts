@@ -22,7 +22,7 @@ const help = `${usage}
 Options:
   --config <path>  Read the materializer configuration from a JSON file
   -h, --help       Show this help
-  -v, --version    Show the installed version
+  -v, --version    Print the installed version
 
 Example:
   tableflow --config ./tableflow.json

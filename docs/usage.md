@@ -1,5 +1,9 @@
 # Tableflow local and cloud configuration
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md)
+
+[Configure a materializer](#configure-a-materializer) · [Use the TypeScript API](#use-the-typescript-api) · [Manage Tableflow Cloud](#manage-tableflow-cloud) · [Guides](#guides) · [Administer cloud resources](#administer-cloud-resources) · [Resource cleanup](#resource-cleanup) · [Check error types](#check-error-types) · [Development](#development)
+
 <a id="tableflow--local-and-cloud-configuration"></a>
 
 [Project and setup](../README.md)
@@ -171,8 +175,7 @@ shutdown sequence.
 
 Import `isTableflowError` from `tableflow` or `tableflow/errors`.
 `isTableflowError(error, 'SCHEMA_UNSUPPORTED')` narrows `error.code` to
-`'SCHEMA_UNSUPPORTED'`. Pass several values to match any of them, or just
-`error` to match the class.
+`'SCHEMA_UNSUPPORTED'`. Pass `error` alone to match the class. Pass several values to match any one of them.
 
 ## Development
 
