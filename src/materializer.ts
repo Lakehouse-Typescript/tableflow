@@ -107,7 +107,7 @@ function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T
   signal.throwIfAborted();
   let abortListener: (() => void) | undefined;
   const aborted = new Promise<never>((_resolve, reject) => {
-    abortListener = () => reject(signal.reason ?? new Error('Operation aborted'));
+    abortListener = () => reject(signal.reason);
     signal.addEventListener('abort', abortListener, { once: true });
     if (signal.aborted) abortListener();
   });
@@ -905,7 +905,7 @@ export class TableflowMaterializer {
     try {
       clusterId = (await raceWithSignal(this.#kafka.admin.cluster.describeCluster(), signal)).clusterId;
     } catch (cause) {
-      if (signal?.aborted) throw signal.reason ?? cause;
+      if (signal?.aborted) throw signal.reason;
       throw new TableflowError(
         'MATERIALIZATION_FAILED',
         'Could not identify the Kafka cluster for source checkpoint safety; verify broker connectivity and DESCRIBE access on the cluster',

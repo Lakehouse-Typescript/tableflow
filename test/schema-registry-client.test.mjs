@@ -433,3 +433,15 @@ test('reports exhausted fetch and response reads while preserving abort reasons'
   });
   await assert.rejects(abortedRead.getSchemaById(1, readController.signal), (error) => error === reason);
 });
+
+test('registry cancellation preserves an explicit null reason across transport failure', async () => {
+  const controller = new AbortController();
+  const client = new SchemaRegistryClient({
+    baseUrl: 'http://registry.test',
+    fetch: async () => {
+      controller.abort(null);
+      throw new Error('transport stopped');
+    },
+  });
+  await assert.rejects(client.getSchemaById(1, controller.signal), error => error === null);
+});

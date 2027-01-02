@@ -109,3 +109,16 @@ export function isTableflowError(
 ): error is TableflowError {
   return error instanceof TableflowError && (codes.length === 0 || codes.includes(error.code));
 }
+
+export function isTableflowApiError<Value extends TableflowApiError['status']>(
+  error: unknown, status: Value, ...others: Value[]
+): error is TableflowApiError & { readonly status: Value };
+export function isTableflowApiError(error: unknown, ...statuses: TableflowApiError['status'][]): error is TableflowApiError;
+export function isTableflowApiError(error: unknown, ...statuses: TableflowApiError['status'][]): error is TableflowApiError {
+  return error instanceof TableflowApiError &&
+    (statuses.length === 0 || statuses.includes(error.status));
+}
+
+export function isHttpRedirectError(error: unknown): error is HttpRedirectError {
+  return error instanceof HttpRedirectError;
+}

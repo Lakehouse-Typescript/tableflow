@@ -376,7 +376,7 @@ export class SchemaRegistryClient {
           signal: requestSignal,
         });
       } catch (cause) {
-        if (signal?.aborted) throw signal.reason ?? cause;
+        if (signal?.aborted) throw signal.reason;
         if (cause instanceof HttpRedirectError) {
           throw new TableflowError('MATERIALIZATION_FAILED', cause.message, { cause });
         }
@@ -404,7 +404,7 @@ export class SchemaRegistryClient {
       try {
         text = await response.text();
       } catch (cause) {
-        if (signal?.aborted) throw signal.reason ?? cause;
+        if (signal?.aborted) throw signal.reason;
         if (attempt >= this.#maxRetries) {
           throw new TableflowError(
             'MATERIALIZATION_FAILED',
