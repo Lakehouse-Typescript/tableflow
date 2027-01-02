@@ -1,6 +1,6 @@
-# Tableflow
+# Tableflow - Stream Kafka topics to Apache Iceberg and Delta Lake
 
-Turn a Kafka topic into an Apache Iceberg or Delta Lake table. Tableflow saves a checkpoint as it writes so the next run can pick up where it left off.
+Append events or apply updates and deletes by record ID. Tableflow saves a checkpoint as it writes so the next run can pick up where it left off.
 
 Define JSON schemas inline or use Confluent Schema Registry for Avro, JSON Schema and Protobuf. The package also includes a client for Confluent Tableflow Cloud.
 
