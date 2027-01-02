@@ -56,7 +56,7 @@ export interface TableflowCatalogConfig {
   oauth2?: RestCatalogConnectOptions['oauth2'];
   warehouse?: string;
   properties?: Readonly<Record<string, string>>;
-  headers?: HeadersInit;
+  headers?: NonNullable<RequestInit['headers']>;
   allowLocalFileIO?: boolean;
   fileIO?: NonNullable<RestCatalogConnectOptions['fileIO']>;
 }

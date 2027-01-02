@@ -15,7 +15,7 @@ export interface TableflowCloudClientOptions {
   apiSecret: string;
   baseUrl?: string;
   fetch?: typeof fetch;
-  headers?: HeadersInit;
+  headers?: NonNullable<RequestInit['headers']>;
   timeoutMs?: number;
   maxPages?: number;
 }
